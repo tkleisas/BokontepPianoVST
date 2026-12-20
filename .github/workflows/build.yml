@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install JUCE Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config \
+            libasound2-dev libfreetype-dev libfontconfig-dev \
+            libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j$(nproc)
+
+      - name: Run CLI DSP smoke test
+        run: |
+          ./build/bokontep_render_cli test_grand.wav
+          ./build/bokontep_render_cli test_prepared.wav --prepared
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BokontepPiano-Linux-x64
+          path: |
+            build/BokontepPiano_artefacts/Release/VST3/
+            build/BokontepPiano_artefacts/Release/CLAP/
+            build/BokontepPiano_artefacts/Release/LV2/
+            build/BokontepPiano_artefacts/Release/Standalone/
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run CLI DSP smoke test
+        run: |
+          .\build\Release\bokontep_render_cli.exe test_grand.wav
+          .\build\Release\bokontep_render_cli.exe test_prepared.wav --prepared
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BokontepPiano-Windows-x64
+          path: |
+            build/BokontepPiano_artefacts/Release/VST3/
+            build/BokontepPiano_artefacts/Release/CLAP/
+            build/BokontepPiano_artefacts/Release/LV2/
+            build/BokontepPiano_artefacts/Release/Standalone/
