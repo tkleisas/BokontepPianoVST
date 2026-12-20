@@ -86,7 +86,7 @@ private:
         const float unaCorda = processor_.getUnaCordaTelemetry();
 
         static const char* excNames[4] = {"HAMMER", "PLUCKED", "BOWED", "E-BOW"};
-        drawPanelFrame(g, r, juce::String("EXCITER & STRINGS  •  ") + excNames[std::clamp(excIdx, 0, 3)]);
+        drawPanelFrame(g, r, juce::String("EXCITER & STRINGS  |  ") + excNames[std::clamp(excIdx, 0, 3)]);
 
         const auto inner = r.withTrimmedTop(20).reduced(10, 6).toFloat();
         const float x0 = inner.getX() + 6.0f;
@@ -189,7 +189,7 @@ private:
 
         juce::String title = isUpright ? "UPRIGHT CABINET" : "GRAND ENCLOSURE";
         if (scale > 1.25f || scale < 0.8f) {
-            title += "  •  " + juce::String(scale, 1) + "x";
+            title += "  |  " + juce::String(scale, 1) + "x";
         }
         drawPanelFrame(g, r, title);
 
@@ -289,7 +289,7 @@ private:
         static const char* modeShort[6] = {"88-KEY", "TRANSPOSE", "5THS", "MAJ PENT", "MIN PENT", "SITAR"};
         static const char* roots[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
 
-        juce::String title = "SYMPATHETIC  •  " + juce::String(modeShort[std::clamp(modeIdx, 0, 5)]);
+        juce::String title = "SYMPATHETIC  |  " + juce::String(modeShort[std::clamp(modeIdx, 0, 5)]);
         if (modeIdx >= 2) {
             title += " (" + juce::String(roots[std::clamp(rootIdx, 0, 11)]) + ")";
         } else if (modeIdx == 1 && transp != 0) {

@@ -1,6 +1,14 @@
 # Bokontep Piano
 
-A physically modeled **Grand, Upright, and Prepared Piano** virtual instrument built in C++20 and JUCE 8, targeting **Linux (Ubuntu)** and **Windows** in **VST3**, **CLAP**, **LV2**, and **Standalone** formats.
+A physically modeled **Grand, Upright, Prepared, and Surreal Piano** virtual instrument built in C++20 and JUCE 8, targeting **Linux (Ubuntu)** and **Windows** in **VST3**, **CLAP**, **LV2**, and **Standalone** formats.
+
+![Bokontep Piano — Voicing & Resonance](docs/screenshots/voicing-grand.png)
+
+## Screenshots
+
+| Prepared Piano (Per-Key Bolts, Felt Mutes & Tacks) | Surreal & Extended (E-Bow, Glass Soundboard & Tunable Harp) |
+| :---: | :---: |
+| ![Prepared Piano Tab](docs/screenshots/prepared-piano.png) | ![Surreal & Extended Tab](docs/screenshots/surreal-ebow.png) |
 
 ## Features
 

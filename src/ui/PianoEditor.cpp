@@ -214,6 +214,11 @@ void BokontepPianoEditor::timerCallback() {
         }
     }
 
+    const int progId = processor_.getCurrentProgram() + 1;
+    if (presetBox_.getSelectedId() != progId) {
+        presetBox_.setSelectedId(progId, juce::dontSendNotification);
+    }
+
     physicsStrip_.tick();
     repaint();
 }
@@ -237,7 +242,7 @@ void BokontepPianoEditor::paint(juce::Graphics& g) {
 
     g.setColour(bokontep::ui::Colors::accent);
     g.setFont(juce::FontOptions(10.5f, juce::Font::plain));
-    g.drawText("MODAL PHYSICAL MODEL  •  v0.2", header.withTrimmedLeft(18).withTrimmedTop(33).removeFromLeft(220),
+    g.drawText("MODAL PHYSICAL MODEL  |  v0.2", header.withTrimmedLeft(18).withTrimmedTop(33).removeFromLeft(220),
                juce::Justification::centredLeft);
 
     // Voice count & stereo meter

@@ -10,6 +10,7 @@ option(BOKONTEP_BUILD_PLUGIN "Build JUCE audio plugins (VST3, LV2, CLAP, Standal
 option(BOKONTEP_BUILD_CLAP "Build CLAP plugin via clap-juce-extensions" ON)
 option(BOKONTEP_BUILD_CLI "Build headless WAV render CLI" ON)
 option(BOKONTEP_BUILD_TESTS "Build automated DSP unit & stress test suite" ON)
+option(BOKONTEP_BUILD_SCREENSHOTS "Build automated UI screenshot generator" OFF)
 
 # ------------------------------------------------------------------------------
 # Pure C++ DSP library (no JUCE dependency)
@@ -134,6 +135,25 @@ if(BOKONTEP_BUILD_PLUGIN)
             TARGET BokontepPiano
             CLAP_ID "com.bokontep.piano"
             CLAP_FEATURES instrument "physical-modeling" stereo
+        )
+    endif()
+
+    if(BOKONTEP_BUILD_SCREENSHOTS)
+        juce_add_console_app(bokontep_screenshots
+            PRODUCT_NAME "Bokontep Screenshot Generator"
+        )
+        target_sources(bokontep_screenshots PRIVATE
+            tools/screenshot_gen/main.cpp
+        )
+        target_include_directories(bokontep_screenshots PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        )
+        target_link_libraries(bokontep_screenshots PRIVATE
+            BokontepPiano
+            juce::juce_audio_utils
+            juce::juce_audio_processors
+            juce::juce_gui_basics
+            juce::juce_gui_extra
         )
     endif()
 endif()

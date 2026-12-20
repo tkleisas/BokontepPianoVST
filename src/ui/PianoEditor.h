@@ -22,10 +22,13 @@ public:
     void resized() override;
     bool keyPressed(const juce::KeyPress& key) override;
 
+    // Public helpers for automated UI screenshot generation
+    void setActiveTab(int tabIndex);
+    void stepVisualizersForSnapshot() { timerCallback(); }
+
 private:
     bool keyPressed(const juce::KeyPress& key, juce::Component* originatingComponent) override;
     void setBaseOctave(int newOctave);
-    void setActiveTab(int tabIndex);
     void timerCallback() override;
 
     struct KnobControl {
