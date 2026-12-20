@@ -48,6 +48,9 @@ public:
     float getSustain() const { return sustain_; }
     bool isSostenutoEngaged() const { return sostenuto_; }
     float getUnaCorda() const { return unaCorda_; }
+    bool isKeyHeld(int midiNote) const {
+        return (midiNote >= 0 && midiNote < 128) ? keysHeld_[static_cast<size_t>(midiNote)] : false;
+    }
 
     // Returns continuous damper engagement for a given note:
     //   0.0 = damper completely lifted (free decay)

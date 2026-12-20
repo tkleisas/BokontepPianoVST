@@ -65,7 +65,9 @@ struct ScheduledEvent {
 
 int main(int argc, char** argv) {
     const std::string outPath = (argc > 1) ? argv[1] : "test_render.wav";
-    const bool usePrepared = (argc > 2 && std::string(argv[2]) == "--prepared");
+    const std::string modeArg = (argc > 2) ? argv[2] : "";
+    const bool usePrepared = (modeArg == "--prepared");
+    const bool useSurreal  = (modeArg == "--surreal");
     constexpr uint32_t kSampleRate = 48000;
     constexpr double kDurationSec = 7.5;
     const size_t totalSamples = static_cast<size_t>(kSampleRate * kDurationSec);
@@ -76,6 +78,19 @@ int main(int argc, char** argv) {
     bokontep::GlobalParams params;
     params.model = bokontep::PianoModel::Grand;
     params.masterGain = 0.85f;
+
+    if (useSurreal) {
+        params.exciterMode = bokontep::ExciterMode::EBow;
+        params.boardMaterial = bokontep::BoardMaterial::GlassCrystal;
+        params.pianoScale = 2.5f;
+        params.inharmonicityWarp = -0.5f;
+        params.sympMode = bokontep::SympatheticMode::SitarTaraf;
+        params.sympRoot = 2;
+        params.sympTranspose = 12;
+        params.sympDrone = 0.75f;
+        params.sympathetic = 0.85f;
+    }
+
     engine.setGlobalParams(params);
 
     if (usePrepared) {

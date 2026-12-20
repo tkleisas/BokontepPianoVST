@@ -1,5 +1,7 @@
 #include "PluginProcessor.h"
 #include "ParameterIDs.h"
+#include "dsp/PianoConstants.h"
+#include "dsp/Presets.h"
 #include "ui/PianoEditor.h"
 
 #include <algorithm>
@@ -92,19 +94,62 @@ BokontepPianoAudioProcessor::createParameterLayout() {
         juce::NormalisableRange<float>(0.0f, 1.5f, 0.001f),
         0.85f));
 
+    // Extended / Surreal parameters (v0.2.0)
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{exciterMode, 1},
+        "Exciter Mode",
+        juce::StringArray{"Hammer", "Plucked", "Bowed", "E-Bow"},
+        0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{boardMaterial, 1},
+        "Soundboard Material",
+        juce::StringArray{"Spruce Wood", "Metallic Plate", "Glass Crystal"},
+        0));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{pianoScale, 1},
+        "Piano Scale",
+        juce::NormalisableRange<float>(0.25f, 4.0f, 0.01f, 0.5f),
+        1.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{inharmonicityWarp, 1},
+        "Inharmonicity Warp",
+        juce::NormalisableRange<float>(-1.0f, 1.0f, 0.005f),
+        0.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{sympMode, 1},
+        "Sympathetic Tuning",
+        juce::StringArray{"Natural 88-Key", "Transpose", "Open Fifths",
+                          "Major Pentatonic", "Minor Pentatonic", "Sitar / Taraf"},
+        0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{sympRoot, 1},
+        "Sympathetic Root",
+        juce::StringArray{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"},
+        0));
+
+    params.push_back(std::make_unique<juce::AudioParameterInt>(
+        juce::ParameterID{sympTranspose, 1},
+        "Sympathetic Transpose",
+        -24, 24, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{sympDrone, 1},
+        "Sympathetic Drone",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.005f),
+        0.0f));
+
     return {params.begin(), params.end()};
 }
 
 const juce::String BokontepPianoAudioProcessor::getProgramName(int index) {
-    switch (index) {
-        case 0: return "Concert Grand (Open Lid)";
-        case 1: return "Intimate Grand (Half Lid)";
-        case 2: return "Studio Upright";
-        case 3: return "Mellow Felt Upright";
-        case 4: return "Prepared: Cage Bolts & Mutes";
-        case 5: return "Prepared: Tack Upright";
-        default: return "Concert Grand (Open Lid)";
-    }
+    const auto& presets = bokontep::getFactoryPresets();
+    const int idx = std::clamp(index, 0, static_cast<int>(presets.size()) - 1);
+    return presets[static_cast<size_t>(idx)].name;
 }
 
 void BokontepPianoAudioProcessor::publishPrepSlotsLockFree() {
@@ -117,10 +162,12 @@ void BokontepPianoAudioProcessor::publishPrepSlotsLockFree() {
 void BokontepPianoAudioProcessor::setPrepRange(int lowMidiNote,
                                                int highMidiNote,
                                                const bokontep::KeyPrepSlot& slot) {
-    const int lo = std::clamp(std::min(lowMidiNote, highMidiNote), 21, 108);
-    const int hi = std::clamp(std::max(lowMidiNote, highMidiNote), 21, 108);
+    const int lo = std::clamp(std::min(lowMidiNote, highMidiNote),
+                              bokontep::kFirstMidiNote, bokontep::kLastMidiNote);
+    const int hi = std::clamp(std::max(lowMidiNote, highMidiNote),
+                              bokontep::kFirstMidiNote, bokontep::kLastMidiNote);
     for (int n = lo; n <= hi; ++n) {
-        uiPrepSlots_[static_cast<size_t>(n - 21)] = slot;
+        uiPrepSlots_[static_cast<size_t>(bokontep::midiToKeyIndex(n))] = slot;
     }
     publishPrepSlotsLockFree();
 }
@@ -131,13 +178,15 @@ void BokontepPianoAudioProcessor::clearAllPreparations() {
 }
 
 bokontep::KeyPrepSlot BokontepPianoAudioProcessor::getKeyPrepSlot(int midiNote) const {
-    const int idx = std::clamp(midiNote - 21, 0, 87);
-    return uiPrepSlots_[static_cast<size_t>(idx)];
+    return uiPrepSlots_[static_cast<size_t>(bokontep::midiToKeyIndex(midiNote))];
 }
 
 void BokontepPianoAudioProcessor::applyPreset(int presetIndex) {
     using namespace bokontep::ParamIDs;
-    currentPreset_ = std::clamp(presetIndex, 0, 5);
+    const auto& presets = bokontep::getFactoryPresets();
+    currentPreset_ = std::clamp(presetIndex, 0, static_cast<int>(presets.size()) - 1);
+    const auto& preset = presets[static_cast<size_t>(currentPreset_)];
+    const auto& g = preset.params;
 
     auto setParam = [this](const char* id, float plainValue) {
         if (auto* p = apvts_.getParameter(id)) {
@@ -145,118 +194,28 @@ void BokontepPianoAudioProcessor::applyPreset(int presetIndex) {
         }
     };
 
-    uiPrepSlots_.fill(bokontep::KeyPrepSlot{});
+    setParam(model, static_cast<float>(g.model));
+    setParam(hammerHardness, g.hammerHardness);
+    setParam(brightness, g.brightness);
+    setParam(decay, g.decay);
+    setParam(strikePosition, g.strikePosition);
+    setParam(inharmonicity, g.inharmonicity);
+    setParam(unisonDetune, g.unisonDetune);
+    setParam(stretchTuning, g.stretchTuning);
+    setParam(sympathetic, g.sympathetic);
+    setParam(bodyResonance, g.bodyResonance);
+    setParam(lidPosition, g.lidPosition);
+    setParam(stereoWidth, g.stereoWidth);
+    setParam(exciterMode, static_cast<float>(g.exciterMode));
+    setParam(boardMaterial, static_cast<float>(g.boardMaterial));
+    setParam(pianoScale, g.pianoScale);
+    setParam(inharmonicityWarp, g.inharmonicityWarp);
+    setParam(sympMode, static_cast<float>(g.sympMode));
+    setParam(sympRoot, static_cast<float>(g.sympRoot));
+    setParam(sympTranspose, static_cast<float>(g.sympTranspose));
+    setParam(sympDrone, g.sympDrone);
 
-    switch (currentPreset_) {
-        case 0: // Concert Grand (Open Lid)
-            setParam(model, 0.0f);
-            setParam(hammerHardness, 0.55f);
-            setParam(brightness, 0.65f);
-            setParam(decay, 0.72f);
-            setParam(strikePosition, 0.125f);
-            setParam(inharmonicity, 0.34f);
-            setParam(unisonDetune, 0.32f);
-            setParam(stretchTuning, 0.68f);
-            setParam(sympathetic, 0.60f);
-            setParam(bodyResonance, 0.64f);
-            setParam(lidPosition, 0.92f);
-            setParam(stereoWidth, 0.75f);
-            break;
-        case 1: // Intimate Grand (Half Lid)
-            setParam(model, 0.0f);
-            setParam(hammerHardness, 0.36f);
-            setParam(brightness, 0.48f);
-            setParam(decay, 0.68f);
-            setParam(strikePosition, 0.135f);
-            setParam(inharmonicity, 0.30f);
-            setParam(unisonDetune, 0.38f);
-            setParam(stretchTuning, 0.62f);
-            setParam(sympathetic, 0.52f);
-            setParam(bodyResonance, 0.70f);
-            setParam(lidPosition, 0.45f);
-            setParam(stereoWidth, 0.60f);
-            break;
-        case 2: // Studio Upright
-            setParam(model, 1.0f);
-            setParam(hammerHardness, 0.58f);
-            setParam(brightness, 0.56f);
-            setParam(decay, 0.55f);
-            setParam(strikePosition, 0.140f);
-            setParam(inharmonicity, 0.48f);
-            setParam(unisonDetune, 0.46f);
-            setParam(stretchTuning, 0.75f);
-            setParam(sympathetic, 0.40f);
-            setParam(bodyResonance, 0.68f);
-            setParam(lidPosition, 0.72f);
-            setParam(stereoWidth, 0.52f);
-            break;
-        case 3: // Mellow Felt Upright
-            setParam(model, 1.0f);
-            setParam(hammerHardness, 0.18f);
-            setParam(brightness, 0.28f);
-            setParam(decay, 0.46f);
-            setParam(strikePosition, 0.160f);
-            setParam(inharmonicity, 0.42f);
-            setParam(unisonDetune, 0.50f);
-            setParam(stretchTuning, 0.65f);
-            setParam(sympathetic, 0.32f);
-            setParam(bodyResonance, 0.74f);
-            setParam(lidPosition, 0.25f);
-            setParam(stereoWidth, 0.48f);
-            break;
-        case 4: // Prepared: Cage Bolts & Mutes
-            setParam(model, 0.0f);
-            setParam(hammerHardness, 0.62f);
-            setParam(brightness, 0.70f);
-            setParam(decay, 0.75f);
-            setParam(strikePosition, 0.125f);
-            setParam(inharmonicity, 0.42f);
-            setParam(unisonDetune, 0.42f);
-            setParam(stretchTuning, 0.65f);
-            setParam(sympathetic, 0.65f);
-            setParam(bodyResonance, 0.66f);
-            setParam(lidPosition, 0.90f);
-            setParam(stereoWidth, 0.78f);
-            // Bass/low-mid: Metallic Bolts with rattle
-            for (int n = 36; n <= 55; ++n) {
-                uiPrepSlots_[static_cast<size_t>(n - 21)] = {
-                    bokontep::PrepType::Bolt, 0.23f + 0.008f * static_cast<float>(n - 36), 0.72f, 0.40f
-                };
-            }
-            // Mid register: Felt/Rubber Mutes (percussive woody thud)
-            for (int n = 56; n <= 67; ++n) {
-                uiPrepSlots_[static_cast<size_t>(n - 21)] = {
-                    bokontep::PrepType::FeltMute, 0.22f, 0.78f, 0.0f
-                };
-            }
-            // Upper register: Crisp Tacks
-            for (int n = 68; n <= 88; ++n) {
-                uiPrepSlots_[static_cast<size_t>(n - 21)] = {
-                    bokontep::PrepType::Tack, 0.15f, 0.80f, 0.18f
-                };
-            }
-            break;
-        case 5: // Prepared: Tack Upright
-            setParam(model, 1.0f);
-            setParam(hammerHardness, 0.72f);
-            setParam(brightness, 0.76f);
-            setParam(decay, 0.58f);
-            setParam(strikePosition, 0.130f);
-            setParam(inharmonicity, 0.52f);
-            setParam(unisonDetune, 0.62f);
-            setParam(stretchTuning, 0.78f);
-            setParam(sympathetic, 0.45f);
-            setParam(bodyResonance, 0.70f);
-            setParam(lidPosition, 0.85f);
-            setParam(stereoWidth, 0.58f);
-            for (int n = 21; n <= 108; ++n) {
-                uiPrepSlots_[static_cast<size_t>(n - 21)] = {
-                    bokontep::PrepType::Tack, 0.14f, 0.75f, 0.12f
-                };
-            }
-            break;
-    }
-
+    bokontep::populatePrepProfile(preset.prepProfile, uiPrepSlots_);
     publishPrepSlotsLockFree();
 }
 
@@ -291,6 +250,19 @@ void BokontepPianoAudioProcessor::syncGlobalParamsFromAPVTS() {
     gp.lidPosition = apvts_.getRawParameterValue(lidPosition)->load();
     gp.stereoWidth = apvts_.getRawParameterValue(stereoWidth)->load();
     gp.masterGain = apvts_.getRawParameterValue(masterGain)->load();
+
+    gp.exciterMode = static_cast<bokontep::ExciterMode>(
+        std::clamp(static_cast<int>(apvts_.getRawParameterValue(exciterMode)->load()), 0, 3));
+    gp.boardMaterial = static_cast<bokontep::BoardMaterial>(
+        std::clamp(static_cast<int>(apvts_.getRawParameterValue(boardMaterial)->load()), 0, 2));
+    gp.pianoScale = apvts_.getRawParameterValue(pianoScale)->load();
+    gp.inharmonicityWarp = apvts_.getRawParameterValue(inharmonicityWarp)->load();
+    gp.sympMode = static_cast<bokontep::SympatheticMode>(
+        std::clamp(static_cast<int>(apvts_.getRawParameterValue(sympMode)->load()), 0, 5));
+    gp.sympRoot = std::clamp(static_cast<int>(apvts_.getRawParameterValue(sympRoot)->load()), 0, 11);
+    gp.sympTranspose = std::clamp(static_cast<int>(apvts_.getRawParameterValue(sympTranspose)->load()), -24, 24);
+    gp.sympDrone = apvts_.getRawParameterValue(sympDrone)->load();
+
     engine_.setGlobalParams(gp);
 }
 
@@ -350,6 +322,9 @@ void BokontepPianoAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         const auto msg = metadata.getMessage();
         if (msg.isNoteOn()) {
             engine_.noteOn(msg.getNoteNumber(), msg.getFloatVelocity());
+            lastNoteMidi_.store(msg.getNoteNumber(), std::memory_order_relaxed);
+            lastNoteVelocity_.store(msg.getFloatVelocity(), std::memory_order_relaxed);
+            noteTriggerCount_.fetch_add(1, std::memory_order_relaxed);
         } else if (msg.isNoteOff()) {
             engine_.noteOff(msg.getNoteNumber());
         } else if (msg.isController()) {
@@ -379,6 +354,12 @@ void BokontepPianoAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     }
     peakL_.store(pL, std::memory_order_relaxed);
     peakR_.store(pR, std::memory_order_relaxed);
+
+    std::array<float, bokontep::SympatheticHarp::kVisBands> bands{};
+    engine_.fillSympatheticVisualBands(bands);
+    for (size_t b = 0; b < bands.size(); ++b) {
+        sympBands_[b].store(bands[b], std::memory_order_relaxed);
+    }
 }
 
 juce::AudioProcessorEditor* BokontepPianoAudioProcessor::createEditor() {

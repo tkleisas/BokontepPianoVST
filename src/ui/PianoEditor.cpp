@@ -6,10 +6,12 @@
 BokontepPianoEditor::BokontepPianoEditor(BokontepPianoAudioProcessor& processor)
     : AudioProcessorEditor(&processor),
       processor_(processor),
+      physicsStrip_(processor),
       preparedPanel_(processor),
+      surrealPanel_(processor),
       keyboard_(processor.getKeyboardState(), juce::MidiKeyboardComponent::horizontalKeyboard) {
     setLookAndFeel(&lookAndFeel_);
-    setSize(980, 505);
+    setSize(1000, 610);
 
     // Preset selector
     for (int i = 0; i < processor_.getNumPrograms(); ++i) {
@@ -21,9 +23,10 @@ BokontepPianoEditor::BokontepPianoEditor(BokontepPianoAudioProcessor& processor)
         if (idx >= 0) {
             processor_.applyPreset(idx);
             preparedPanel_.syncFromProcessor();
-            // Auto-switch to Prepared Piano tab when choosing a Prepared preset
-            if (idx >= 4) {
-                setActiveTab(1);
+            if (idx == 4 || idx == 5) {
+                setActiveTab(1); // Prepared Piano tab
+            } else if (idx >= 6) {
+                setActiveTab(2); // Surreal & Extended tab
             }
         }
     };
@@ -35,6 +38,8 @@ BokontepPianoEditor::BokontepPianoEditor(BokontepPianoAudioProcessor& processor)
     addAndMakeVisible(modelBox_);
     modelAttachment_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
         processor_.getAPVTS(), bokontep::ParamIDs::model, modelBox_);
+
+    addAndMakeVisible(physicsStrip_);
 
     // Tab buttons
     auto setupTabBtn = [this](juce::TextButton& btn, int tabIdx) {
@@ -49,6 +54,7 @@ BokontepPianoEditor::BokontepPianoEditor(BokontepPianoAudioProcessor& processor)
     };
     setupTabBtn(tabVoicingBtn_, 0);
     setupTabBtn(tabPreparedBtn_, 1);
+    setupTabBtn(tabSurrealBtn_, 2);
 
     // Group 1: Strings & Hammer (7 knobs)
     addKnob(stringKnobs_, bokontep::ParamIDs::hammerHardness, "Hammer");
@@ -67,6 +73,7 @@ BokontepPianoEditor::BokontepPianoEditor(BokontepPianoAudioProcessor& processor)
     addKnob(resonanceKnobs_, bokontep::ParamIDs::masterGain, "Master");
 
     addAndMakeVisible(preparedPanel_);
+    addAndMakeVisible(surrealPanel_);
 
     auto setupPedalBtn = [this](juce::TextButton& btn, int ccNum) {
         btn.setClickingTogglesState(true);
@@ -116,11 +123,14 @@ BokontepPianoEditor::~BokontepPianoEditor() {
 }
 
 void BokontepPianoEditor::setActiveTab(int tabIndex) {
-    activeTab_ = std::clamp(tabIndex, 0, 1);
-    const bool showVoicing = (activeTab_ == 0);
+    activeTab_ = std::clamp(tabIndex, 0, 2);
+    const bool showVoicing  = (activeTab_ == 0);
+    const bool showPrepared = (activeTab_ == 1);
+    const bool showSurreal  = (activeTab_ == 2);
 
     tabVoicingBtn_.setToggleState(showVoicing, juce::dontSendNotification);
-    tabPreparedBtn_.setToggleState(!showVoicing, juce::dontSendNotification);
+    tabPreparedBtn_.setToggleState(showPrepared, juce::dontSendNotification);
+    tabSurrealBtn_.setToggleState(showSurreal, juce::dontSendNotification);
 
     for (auto& k : stringKnobs_) {
         k->slider.setVisible(showVoicing);
@@ -130,8 +140,10 @@ void BokontepPianoEditor::setActiveTab(int tabIndex) {
         k->slider.setVisible(showVoicing);
         k->label.setVisible(showVoicing);
     }
-    preparedPanel_.setVisible(!showVoicing);
-    if (!showVoicing) {
+    preparedPanel_.setVisible(showPrepared);
+    surrealPanel_.setVisible(showSurreal);
+
+    if (showPrepared) {
         preparedPanel_.syncFromProcessor();
     }
     repaint();
@@ -202,6 +214,7 @@ void BokontepPianoEditor::timerCallback() {
         }
     }
 
+    physicsStrip_.tick();
     repaint();
 }
 
@@ -209,7 +222,7 @@ void BokontepPianoEditor::paint(juce::Graphics& g) {
     g.fillAll(bokontep::ui::Colors::bgDark);
 
     // Header bar
-    auto header = getLocalBounds().removeFromTop(58);
+    auto header = getLocalBounds().removeFromTop(56);
     g.setColour(bokontep::ui::Colors::panelBg);
     g.fillRect(header);
     g.setColour(bokontep::ui::Colors::panelBorder);
@@ -224,17 +237,17 @@ void BokontepPianoEditor::paint(juce::Graphics& g) {
 
     g.setColour(bokontep::ui::Colors::accent);
     g.setFont(juce::FontOptions(10.5f, juce::Font::plain));
-    g.drawText("MODAL PHYSICAL MODEL", header.withTrimmedLeft(18).withTrimmedTop(34).removeFromLeft(220),
+    g.drawText("MODAL PHYSICAL MODEL  •  v0.2", header.withTrimmedLeft(18).withTrimmedTop(33).removeFromLeft(220),
                juce::Justification::centredLeft);
 
-    // Voice count & stereo meter on right side of header
+    // Voice count & stereo meter
     auto rightArea = header.withTrimmedRight(16).removeFromRight(205);
     g.setColour(bokontep::ui::Colors::textMuted);
     g.setFont(juce::FontOptions(12.0f));
     g.drawText("Voices: " + juce::String(activeVoices_) + " / 64",
                rightArea.removeFromLeft(95), juce::Justification::centredRight);
 
-    auto meterArea = rightArea.reduced(8, 18);
+    auto meterArea = rightArea.reduced(8, 17);
     const int barH = 7;
     auto drawMeter = [&](juce::Rectangle<int> r, float val) {
         g.setColour(bokontep::ui::Colors::trackBg);
@@ -267,23 +280,29 @@ void BokontepPianoEditor::paint(juce::Graphics& g) {
 
 void BokontepPianoEditor::resized() {
     auto area = getLocalBounds();
-    auto header = area.removeFromTop(58);
+    auto header = area.removeFromTop(56);
 
     // Model + Preset boxes centered in header
-    auto selectors = header.withSizeKeepingCentre(420, 30);
-    modelBox_.setBounds(selectors.removeFromLeft(160));
-    selectors.removeFromLeft(12);
+    auto selectors = header.withSizeKeepingCentre(440, 30);
+    modelBox_.setBounds(selectors.removeFromLeft(155));
+    selectors.removeFromLeft(10);
     presetBox_.setBounds(selectors);
 
-    // Tab bar
-    auto tabRow = area.removeFromTop(36).reduced(16, 4);
-    tabVoicingBtn_.setBounds(tabRow.removeFromLeft(190));
-    tabRow.removeFromLeft(8);
-    tabPreparedBtn_.setBounds(tabRow.removeFromLeft(210));
+    // Live 3-panel physics visualizer strip
+    physicsStrip_.setBounds(area.removeFromTop(112).reduced(16, 8));
 
-    // Main content area (shared by Voicing cards and Prepared Piano panel)
-    auto mainArea = area.removeFromTop(256).reduced(16, 6);
+    // Tab bar
+    auto tabRow = area.removeFromTop(34).reduced(16, 3);
+    tabVoicingBtn_.setBounds(tabRow.removeFromLeft(185));
+    tabRow.removeFromLeft(8);
+    tabPreparedBtn_.setBounds(tabRow.removeFromLeft(205));
+    tabRow.removeFromLeft(8);
+    tabSurrealBtn_.setBounds(tabRow.removeFromLeft(185));
+
+    // Main content area (shared by Voicing cards, Prepared Piano, and Surreal panel)
+    auto mainArea = area.removeFromTop(254).reduced(16, 6);
     preparedPanel_.setBounds(mainArea);
+    surrealPanel_.setBounds(mainArea);
 
     const int cardGap = 14;
     auto cardArea = mainArea;
@@ -315,7 +334,7 @@ void BokontepPianoEditor::resized() {
     layoutKnobGrid(rightCardBounds_, resonanceKnobs_, 3);
 
     // Pedal + Octave bar
-    auto pedalRow = area.removeFromTop(44).reduced(16, 4);
+    auto pedalRow = area.removeFromTop(42).reduced(16, 4);
     const int gap = 10;
 
     auto octArea = pedalRow.removeFromRight(210);

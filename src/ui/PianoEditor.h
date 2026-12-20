@@ -1,7 +1,9 @@
 #pragma once
 
 #include "LookAndFeel.h"
+#include "PhysicsVisualizerStrip.h"
 #include "PreparedPianoPanel.h"
+#include "SurrealPanel.h"
 #include "plugin/PluginProcessor.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -43,14 +45,19 @@ private:
     juce::ComboBox modelBox_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modelAttachment_;
 
-    // Tab switcher: 0 = Voicing & Resonance, 1 = Prepared Piano
+    // Live 3-panel physics visualizer strip
+    bokontep::ui::PhysicsVisualizerStrip physicsStrip_;
+
+    // Tab switcher: 0 = Voicing & Resonance, 1 = Prepared Piano, 2 = Surreal & Extended
     juce::TextButton tabVoicingBtn_{"Voicing & Resonance"};
     juce::TextButton tabPreparedBtn_{"Prepared Piano (Per-Key)"};
+    juce::TextButton tabSurrealBtn_{"Surreal & Extended"};
     int activeTab_ = 0;
 
     std::vector<std::unique_ptr<KnobControl>> stringKnobs_;
     std::vector<std::unique_ptr<KnobControl>> resonanceKnobs_;
     bokontep::ui::PreparedPianoPanel preparedPanel_;
+    bokontep::ui::SurrealPanel surrealPanel_;
 
     juce::TextButton unaCordaBtn_{"Una Corda (CC67)"};
     juce::TextButton sostenutoBtn_{"Sostenuto (CC66)"};

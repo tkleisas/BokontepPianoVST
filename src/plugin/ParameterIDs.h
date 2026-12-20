@@ -16,4 +16,14 @@ inline constexpr const char* bodyResonance = "bodyResonance";
 inline constexpr const char* lidPosition = "lidPosition";
 inline constexpr const char* stereoWidth = "stereoWidth";
 
+// Extended / Surreal parameters (v0.2.0)
+inline constexpr const char* exciterMode = "exciterMode";
+inline constexpr const char* boardMaterial = "boardMaterial";
+inline constexpr const char* pianoScale = "pianoScale";
+inline constexpr const char* inharmonicityWarp = "inharmonicityWarp";
+inline constexpr const char* sympMode = "sympMode";
+inline constexpr const char* sympRoot = "sympRoot";
+inline constexpr const char* sympTranspose = "sympTranspose";
+inline constexpr const char* sympDrone = "sympDrone";
+
 } // namespace bokontep::ParamIDs

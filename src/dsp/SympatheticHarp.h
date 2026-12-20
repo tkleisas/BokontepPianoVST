@@ -10,27 +10,31 @@
 
 namespace bokontep {
 
-// 88-string lightweight sympathetic resonance harp (MIDI 21..108).
-// Models:
-//  - Sustain pedal full-harp resonance (including half-pedaling)
-//  - Silently held keys & sostenuto-latched keys ringing in response to played notes
-//  - Undamped top treble strings (MIDI 89..108) adding natural shimmer
+// 88-string Tunable Sympathetic Resonance Harp (MIDI 21..108).
+// Supports:
+//  - Natural 88-key piano sympathetic resonance (sustain, half-pedal, silently held keys, undamped treble)
+//  - Transposed sympathetic shimmer (-24..+24 semitones)
+//  - Scale/Drone Lock modes (Open Fifths, Major/Minor Pentatonic, Sitar/Taraf) with Root & Drone Sustain
+//  - 24-band live energy telemetry for the UI Sympathetic Harp Visualizer
 class SympatheticHarp {
 public:
     static constexpr int kFirstNote = 21;
     static constexpr int kNumKeys = 88;
+    static constexpr int kVisBands = 24;
 
     void prepare(double sampleRate) {
         sampleRate_ = sampleRate;
+        // Allocate enough delay for lowest possible transposed sympathetic string (24 Hz)
+        const size_t maxBassSamples = static_cast<size_t>(sampleRate / 22.0) + 16;
         for (int i = 0; i < kNumKeys; ++i) {
             const int midiNote = kFirstNote + i;
-            // Allocate per-key buffer sized tightly to its own lowest possible pitch
-            const float approxHz = 440.0f * std::pow(2.0f, (static_cast<float>(midiNote) - 69.0f) / 12.0f);
-            const size_t maxSamples = static_cast<size_t>(sampleRate / std::max(22.0f, approxHz * 0.85f)) + 8;
+            const float approxHz = 440.0f * std::pow(2.0f, (static_cast<float>(midiNote - 12) - 69.0f) / 12.0f);
+            const size_t maxSamples = std::min(maxBassSamples,
+                                               static_cast<size_t>(sampleRate / std::max(24.0f, approxHz * 0.85f)) + 8);
             strings_[static_cast<size_t>(i)].allocate(maxSamples);
         }
         reset();
-        updateTuning(PianoModel::Grand, 0.65f, 0.65f);
+        updateTuning(GlobalParams{});
     }
 
     void reset() {
@@ -46,41 +50,90 @@ public:
         outDcYR_ = 0.0f;
     }
 
-    void updateTuning(PianoModel model, float stretchTuning, float decayParam) {
-        const bool isUpright = (model == PianoModel::Upright);
-        if (lastModel_ == model &&
-            std::abs(lastStretch_ - stretchTuning) < 1e-4f &&
-            std::abs(lastDecay_ - decayParam) < 1e-4f) {
+    static int quantizeNoteToScale(int midiNote, SympatheticMode mode, int root) {
+        if (mode == SympatheticMode::Natural || mode == SympatheticMode::Transpose) {
+            return midiNote;
+        }
+        static constexpr int kFifths[2]   = {0, 7};
+        static constexpr int kMajPent[5]  = {0, 2, 4, 7, 9};
+        static constexpr int kMinPent[5]  = {0, 3, 5, 7, 10};
+        static constexpr int kSitar[7]    = {0, 2, 4, 6, 7, 9, 11}; // Raga Yaman / Taraf
+
+        const int* scale = kFifths;
+        int len = 2;
+        if (mode == SympatheticMode::MajorPentatonic)      { scale = kMajPent; len = 5; }
+        else if (mode == SympatheticMode::MinorPentatonic) { scale = kMinPent; len = 5; }
+        else if (mode == SympatheticMode::SitarTaraf)      { scale = kSitar;   len = 7; }
+
+        const int r = ((root % 12) + 12) % 12;
+        const int rel = ((midiNote - r) % 12 + 12) % 12;
+        const int baseOct = midiNote - rel;
+
+        int bestDist = 99;
+        int bestSemi = scale[0];
+        for (int i = 0; i < len; ++i) {
+            int d = std::abs(rel - scale[i]);
+            if (d > 6) d = 12 - d;
+            if (d < bestDist) {
+                bestDist = d;
+                bestSemi = scale[i];
+            }
+        }
+        return baseOct + bestSemi;
+    }
+
+    void updateTuning(const GlobalParams& params) {
+        if (lastModel_ == params.model &&
+            std::abs(lastStretch_ - params.stretchTuning) < 1e-4f &&
+            std::abs(lastDecay_ - params.decay) < 1e-4f &&
+            std::abs(lastScale_ - params.pianoScale) < 1e-4f &&
+            lastSympMode_ == params.sympMode &&
+            lastSympRoot_ == params.sympRoot &&
+            lastSympTranspose_ == params.sympTranspose) {
             return;
         }
-        lastModel_ = model;
-        lastStretch_ = stretchTuning;
-        lastDecay_ = decayParam;
+        lastModel_ = params.model;
+        lastStretch_ = params.stretchTuning;
+        lastDecay_ = params.decay;
+        lastScale_ = params.pianoScale;
+        lastSympMode_ = params.sympMode;
+        lastSympRoot_ = params.sympRoot;
+        lastSympTranspose_ = params.sympTranspose;
 
-        const float decayScale = 0.45f + 1.1f * std::clamp(decayParam, 0.0f, 1.0f);
+        const bool isUpright = (params.model == PianoModel::Upright);
+        const float decayScale = (0.45f + 1.15f * std::clamp(params.decay, 0.0f, 1.0f)) *
+                                 std::pow(std::clamp(params.pianoScale, 0.25f, 4.0f), 0.5f);
         const float modelDecay = isUpright ? 0.72f : 1.0f;
 
         for (int i = 0; i < kNumKeys; ++i) {
             const int midiNote = kFirstNote + i;
             const float keyPos = static_cast<float>(i) / 87.0f;
-            const float stretchCents = computeRailsbackCents(midiNote, isUpright, stretchTuning);
-            const float totalSemitones = (static_cast<float>(midiNote) - 69.0f) + (stretchCents / 100.0f);
-            const float freq = 440.0f * std::pow(2.0f, totalSemitones / 12.0f);
 
-            const float lpCoeff = isUpright ? (0.28f + 0.30f * keyPos) : (0.34f + 0.36f * keyPos);
+            // Apply scale lock + transpose
+            int targetNote = quantizeNoteToScale(midiNote, params.sympMode, params.sympRoot);
+            if (params.sympMode != SympatheticMode::Natural) {
+                targetNote += std::clamp(params.sympTranspose, -24, 24);
+            }
+            targetNote = std::clamp(targetNote, 21, 114);
+
+            const float stretchCents = computeRailsbackCents(std::clamp(targetNote, 21, 108), isUpright, params.stretchTuning);
+            const float totalSemitones = (static_cast<float>(targetNote) - 69.0f) + (stretchCents / 100.0f);
+            const float freq = std::clamp(440.0f * std::pow(2.0f, totalSemitones / 12.0f),
+                                          26.0f, static_cast<float>(sampleRate_ * 0.40));
+
+            const float lpCoeff = isUpright ? (0.30f + 0.30f * keyPos) : (0.36f + 0.36f * keyPos);
             const float lpDelay = (1.0f - lpCoeff) / std::max(0.05f, lpCoeff) * 0.5f;
             const float delaySamples = std::max(2.0f, static_cast<float>(sampleRate_) / freq - lpDelay);
 
-            const float t60 = (8.5f * std::pow(0.10f, keyPos) + 0.55f) * decayScale * modelDecay;
+            const float t60 = (8.5f * std::pow(0.10f, keyPos) + 0.60f) * decayScale * modelDecay;
             const float cycles = std::max(1.0f, freq * t60);
-            const float loopGain = std::clamp(std::pow(10.0f, -3.0f / cycles), 0.90f, 0.9992f);
+            const float loopGain = std::clamp(std::pow(10.0f, -3.0f / cycles), 0.90f, 0.9993f);
 
             auto& s = strings_[static_cast<size_t>(i)];
             s.setParameters(delaySamples, loopGain, lpCoeff, midiNote <= 88, keyPos);
         }
     }
 
-    // Excites the sympathetic harp with the summed bridge signal and outputs stereo resonance.
     void processSample(float bridgeInput,
                        const PedalState& pedals,
                        const GlobalParams& params,
@@ -94,44 +147,42 @@ public:
             return;
         }
 
-        // Band-limit bridge excitation (~65 Hz .. ~5.5 kHz) for natural woody coupling
         const float hp = bridgeInput - inHpX1_ + 0.991f * inHpY1_;
         inHpX1_ = bridgeInput;
         inHpY1_ = hp;
 
         const bool isUpright = (params.model == PianoModel::Upright);
-        const float lpAlpha = isUpright ? 0.32f : 0.42f;
+        const float lpAlpha = isUpright ? 0.32f : 0.44f;
         inLp_ += lpAlpha * (hp - inLp_);
 
-        // Strictly passive coupling gain so the harp can never run away
-        const float modelCoupling = isUpright ? 0.011f : 0.016f;
+        const float modelCoupling = isUpright ? 0.012f : 0.017f;
         const float excitation = inLp_ * modelCoupling * sympAmount;
 
         float sumL = 0.0f;
         float sumR = 0.0f;
         const float width = std::clamp(params.stereoWidth, 0.0f, 1.0f);
+        const float droneLift = std::clamp(params.sympDrone, 0.0f, 1.0f);
 
         for (int i = 0; i < kNumKeys; ++i) {
             auto& s = strings_[static_cast<size_t>(i)];
             const int midiNote = kFirstNote + i;
             float damper = pedals.getDamperAmount(midiNote, s.hasDamper);
 
-            // Felt-muted keys also damp their sympathetic string!
+            // Drone Sustain lifts sympathetic dampers even without holding the sustain pedal
+            damper *= (1.0f - droneLift);
+
             const auto& prep = prepSlots[static_cast<size_t>(i)];
             if (prep.type == PrepType::FeltMute) {
                 damper = std::clamp(damper + 0.85f * prep.intensity, 0.0f, 1.0f);
             }
 
-            // Fast skip when fully damped and silent
             if (damper > 0.98f && s.energy < 1.0e-6f) {
                 continue;
             }
 
-            // Undamped strings receive full excitation; damped strings receive minimal coupling
             const float effExcite = excitation * (1.0f - 0.92f * damper);
             const float y = s.step(effExcite, damper);
 
-            // Stereo spread across harp
             const float pan = (s.keyPos * 2.0f - 1.0f) * 0.72f * width;
             const float gR = 0.5f * (1.0f + pan);
             const float gL = 1.0f - gR;
@@ -139,7 +190,6 @@ public:
             sumR += y * gR;
         }
 
-        // Gentle DC blocker on harp output
         const float dcL = sumL - outDcXL_ + 0.996f * outDcYL_;
         outDcXL_ = sumL;
         outDcYL_ = dcL;
@@ -148,10 +198,19 @@ public:
         outDcXR_ = sumR;
         outDcYR_ = dcR;
 
-        // Normalize harp output level
-        const float outScale = 0.45f * sympAmount;
+        const float outScale = 0.48f * sympAmount;
         outL = dcL * outScale;
         outR = dcR * outScale;
+    }
+
+    // Aggregates the 88 sympathetic string energies into 24 visual harp bins for UI telemetry.
+    void fillVisualBands(std::array<float, kVisBands>& bands) const {
+        bands.fill(0.0f);
+        for (int i = 0; i < kNumKeys; ++i) {
+            const int b = std::min(kVisBands - 1, (i * kVisBands) / kNumKeys);
+            bands[static_cast<size_t>(b)] = std::max(bands[static_cast<size_t>(b)],
+                                                     strings_[static_cast<size_t>(i)].energy);
+        }
     }
 
 private:
@@ -186,7 +245,8 @@ private:
         }
 
         void setParameters(float delaySamples, float gain, float lp, bool damper, float pos) {
-            const float d = std::max(2.0f, delaySamples);
+            const float maxAllowed = static_cast<float>(mask - 2);
+            const float d = std::clamp(delaySamples, 2.0f, maxAllowed);
             intDelay = static_cast<size_t>(std::floor(d));
             frac = d - static_cast<float>(intDelay);
             loopGain = gain;
@@ -200,10 +260,8 @@ private:
             const size_t idx1 = (idx0 - 1) & mask;
             const float delayed = buf[idx0] + frac * (buf[idx1] - buf[idx0]);
 
-            // 1-pole loop lowpass
             lpState += lpCoeff * (delayed - lpState);
 
-            // Continuous damper attenuation
             const float dampAtten = (damper > 0.001f) ? (1.0f - 0.16f * damper * damper) : 1.0f;
             float next = lpState * loopGain * dampAtten + input;
 
@@ -214,7 +272,7 @@ private:
             buf[writeIdx] = next;
             writeIdx = (writeIdx + 1) & mask;
 
-            energy = energy * 0.998f + std::abs(delayed) * 0.002f;
+            energy = energy * 0.997f + std::abs(delayed) * 0.003f;
             return delayed;
         }
     };
@@ -222,9 +280,13 @@ private:
     double sampleRate_ = 48000.0;
     std::array<SympString, kNumKeys> strings_{};
 
-    PianoModel lastModel_ = PianoModel::Upright; // force initial update
+    PianoModel lastModel_ = PianoModel::Upright;
     float lastStretch_ = -1.0f;
     float lastDecay_ = -1.0f;
+    float lastScale_ = -1.0f;
+    SympatheticMode lastSympMode_ = SympatheticMode::SitarTaraf;
+    int lastSympRoot_ = -1;
+    int lastSympTranspose_ = 99;
 
     float inLp_ = 0.0f;
     float inHpX1_ = 0.0f;

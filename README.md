@@ -23,8 +23,27 @@ A physically modeled **Grand, Upright, and Prepared Piano** virtual instrument b
   * Interactive 88-key click-and-drag range strip and live vector string visualizer.
   * **Felt / Mute** (localized high-frequency damping + sympathetic muting), **Bolt / Screw** (nodal inharmonic mode shifting + velocity-sensitive metallic rattle), and **Tack** (rigid metallic hammer transient).
   * Lock-free audio-thread state synchronization and full DAW session XML recall.
-* **6 Built-in Presets**
-  * *Concert Grand (Open Lid)*, *Intimate Grand (Half Lid)*, *Studio Upright*, *Mellow Felt Upright*, *Prepared: Cage Bolts & Mutes*, and *Prepared: Tack Upright*.
+* **10 Built-in Presets**
+  * *Concert Grand (Open Lid)*, *Intimate Grand (Half Lid)*, *Studio Upright*, *Mellow Felt Upright*, *Prepared: Cage Bolts & Mutes*, *Prepared: Tack Upright*, *Surreal: Leviathan 10m Grand*, *Surreal: Sitar Drone Piano*, *Surreal: E-Bow Celestial Pad*, and *Surreal: Bowed Alien Bells*.
+* **Extended / Surreal Physical Modeling & Live Visualizers**
+  * **3-Panel Live Physics Strip**: Real-time vector visualizers for Exciter & Unison Strings, Grand/Upright Enclosure & Lid, and the 24-band Sympathetic Harp.
+  * **4 Exciters**: Hammer, Plucked, Bowed (continuous rosin sustain), and E-Bow (infinite magnetic harmonic swell).
+  * **Impossible Physics**: Piano Scale (`0.25x` Micro ↔ `4.0x` Giant), bipolar Inharmonicity Warp (`-1.0` alien flat ↔ `+1.0` bell), Soundboard Materials (Spruce Wood / Metallic Plate / Glass Crystal), and **Tunable Sympathetic Harp** (Natural, Transpose, Open Fifths, Major/Minor Pentatonic, Sitar/Taraf + Drone Sustain).
+
+## Architecture
+
+The codebase maintains a strict separation between real-time DSP and UI/plugin host integration:
+
+* `src/dsp/` — **Pure C++20 DSP engine** (zero JUCE dependency, lock-free & allocation-free on the audio thread):
+  * `PianoConstants.h`, `PianoParameters.h`, `Presets.h` — Shared constants, 88-key physical parameter tables, and declarative factory presets.
+  * `PianoVoice.h` — 32-mode paired Prompt+Singing modal voice with 4 exciters and per-key preparations.
+  * `SympatheticHarp.h` — 88-string tunable sympathetic waveguide harp + 24-band visual telemetry.
+  * `SoundboardEnclosure.h` — 32-mode dense soundboard + 8-channel Hadamard FDN enclosure.
+  * `PedalState.h`, `PianoEngine.h` — 3-pedal state machine and 64-voice polyphonic engine.
+* `src/plugin/` — JUCE `AudioProcessor`, `APVTS` parameter layout, lock-free double-buffered preparation sync, and XML session recall.
+* `src/ui/` — Custom vector JUCE `LookAndFeel`, 3-panel live physics visualizer, Voicing/Prepared/Surreal tabs.
+* `tests/dsp_tests.cpp` — Automated CTest suite validating tuning, dynamics, pedals, sympathetic harp, all exciters, prepared modes, factory presets, and multi-rate polyphony stress.
+* `tools/render_cli/` — Headless WAV renderer for offline DSP inspection.
 
 ## Building from Source
 
@@ -61,12 +80,18 @@ cmake --build build --config Release --parallel
 
 Built artifacts will be placed in `build\BokontepPiano_artefacts\Release\` (`VST3`, `CLAP`, `LV2`, and `Standalone`).
 
-### Headless CLI Renderer
+### Headless CLI Renderer & Automated Tests
 
-A standalone pure-C++ CLI renderer is included for fast offline DSP testing:
+Run the automated CTest DSP verification suite:
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+Render offline WAV files for DSP inspection:
 ```bash
 ./build/bokontep_render_cli grand_test.wav
 ./build/bokontep_render_cli prepared_test.wav --prepared
+./build/bokontep_render_cli surreal_test.wav --surreal
 ```
 
 ## Keyboard Shortcuts (Standalone / UI)

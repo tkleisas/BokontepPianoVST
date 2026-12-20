@@ -21,7 +21,8 @@ public:
 
     void prepare(double sampleRate) {
         sampleRate_ = sampleRate;
-        const size_t maxFdnDelay = static_cast<size_t>(sampleRate * 0.065) + 16;
+        // Support up to 4.0x Giant Piano scale (2x FDN delay lengths -> ~110 ms max)
+        const size_t maxFdnDelay = static_cast<size_t>(sampleRate * 0.125) + 16;
         for (auto& dl : fdnBuf_) {
             size_t sz = 1;
             while (sz < maxFdnDelay) {
@@ -31,7 +32,7 @@ public:
         }
         fdnMask_ = fdnBuf_[0].size() - 1;
         reset();
-        updateProfile(PianoModel::Grand, 0.85f);
+        updateProfile(PianoModel::Grand, 0.85f, 1.0f, BoardMaterial::SpruceWood);
     }
 
     void reset() {
@@ -48,40 +49,57 @@ public:
         lidLpR_ = 0.0f;
     }
 
-    void updateProfile(PianoModel model, float lidPosition) {
+    void updateProfile(PianoModel model,
+                       float lidPosition,
+                       float pianoScale = 1.0f,
+                       BoardMaterial material = BoardMaterial::SpruceWood) {
         const float lid = std::clamp(lidPosition, 0.0f, 1.0f);
-        if (lastModel_ == model && std::abs(lastLid_ - lid) < 1e-4f) {
+        const float scale = std::clamp(pianoScale, 0.25f, 4.0f);
+        if (lastModel_ == model &&
+            std::abs(lastLid_ - lid) < 1e-4f &&
+            std::abs(lastScale_ - scale) < 1e-4f &&
+            lastMaterial_ == material) {
             return;
         }
         lastModel_ = model;
         lastLid_ = lid;
+        lastScale_ = scale;
+        lastMaterial_ = material;
 
         const bool isUpright = (model == PianoModel::Upright);
         constexpr double kTwoPi = 6.28318530717958647692;
 
-        // Generate 32 dense, organically spaced spruce soundboard modes
-        // Grand starts deep (~78 Hz); Upright starts tighter (~112 Hz)
-        const double fStart = isUpright ? 112.0 : 78.0;
-        const double fEnd   = isUpright ? 3400.0 : 3650.0;
-        const double ratio  = std::pow(fEnd / fStart, 1.0 / static_cast<double>(kNumModes - 1));
+        // Larger Piano Scale lowers soundboard modal frequencies (massive wooden monolith);
+        // Micro scale raises them (tiny toy/celesta box).
+        const double freqScale = 1.0 / std::sqrt(static_cast<double>(scale));
+        const double fStart = (isUpright ? 112.0 : 78.0) * freqScale;
+        const double fEnd   = (material == BoardMaterial::GlassCrystal ? 6200.0
+                               : (material == BoardMaterial::MetallicPlate ? 5200.0
+                                  : (isUpright ? 3400.0 : 3650.0))) * std::clamp(freqScale, 0.65, 1.45);
+        const double ratio  = std::pow(fEnd / std::max(28.0, fStart), 1.0 / static_cast<double>(kNumModes - 1));
 
         for (size_t i = 0; i < kNumModes; ++i) {
-            // Slight irregular wood-grain spacing so modes never form metallic comb patterns
             const double jitter = 1.0 + 0.032 * std::sin(static_cast<double>(i) * 2.17 + (isUpright ? 1.3 : 0.4));
             const double f = std::clamp(fStart * std::pow(ratio, static_cast<double>(i)) * jitter,
-                                        30.0, sampleRate_ * 0.42);
+                                        28.0, sampleRate_ * 0.42);
             const double norm = static_cast<double>(i) / static_cast<double>(kNumModes - 1);
 
-            // Broad woody Q (3.0 .. 5.5) for warm, dense soundboard radiation
-            const double q = isUpright ? (3.2 + 2.2 * std::sin(norm * 3.14159))
-                                       : (2.8 + 2.4 * std::sin(norm * 3.14159));
-
-            // Warm low-mid spruce body contour (full 100-600 Hz, gently tapering toward 3.5 kHz)
+            double q = isUpright ? (3.2 + 2.2 * std::sin(norm * 3.14159))
+                                 : (2.8 + 2.4 * std::sin(norm * 3.14159));
             double gain = 0.20 * std::pow(1.0 - 0.72 * norm, 1.35);
-            if (isUpright && f > 220.0 && f < 850.0) {
-                gain *= 1.25; // Characteristic upright wooden box midrange
-            } else if (!isUpright && f > 80.0 && f < 340.0) {
-                gain *= 1.22; // Deep concert grand spruce warmth
+
+            if (material == BoardMaterial::MetallicPlate) {
+                q *= 2.4; // Shimmering metallic plate/gong resonances
+                gain = 0.18 * std::pow(1.0 - 0.42 * norm, 0.9);
+            } else if (material == BoardMaterial::GlassCrystal) {
+                q *= 3.2; // High-Q crystalline glass/bell body
+                gain = 0.16 * (0.55 + 0.75 * std::sin(norm * 3.14159));
+            } else {
+                if (isUpright && f > 220.0 && f < 850.0) {
+                    gain *= 1.25;
+                } else if (!isUpright && f > 80.0 && f < 340.0) {
+                    gain *= 1.22;
+                }
             }
 
             const double w0 = kTwoPi * f / sampleRate_;
@@ -94,13 +112,12 @@ public:
             m.a1 = static_cast<float>((-2.0 * std::cos(w0)) / a0);
             m.a2 = static_cast<float>((1.0 - alpha) / a0);
 
-            // Smooth stereo spread across the spruce board
             const float pan = 0.5f + 0.30f * std::sin(static_cast<float>(i) * 1.45f);
             m.panL = pan;
             m.panR = 1.0f - pan;
         }
 
-        // 8-channel prime acoustic delay lengths (ms)
+        // 8-channel prime acoustic delay lengths scaled by sqrt(pianoScale)
         static constexpr std::array<float, kFdnChannels> kGrandMs = {
             9.7f, 13.1f, 17.9f, 22.7f, 28.3f, 34.9f, 41.9f, 49.1f
         };
@@ -108,26 +125,30 @@ public:
             5.3f, 7.9f, 10.7f, 13.9f, 17.3f, 21.1f, 25.7f, 30.7f
         };
         const auto& ms = isUpright ? kUprightMs : kGrandMs;
+        const float delayScale = std::sqrt(scale);
 
         for (size_t c = 0; c < kFdnChannels; ++c) {
-            fdnDelay_[c] = std::max<size_t>(4, static_cast<size_t>(sampleRate_ * ms[c] * 0.001));
+            const size_t d = static_cast<size_t>(sampleRate_ * ms[c] * delayScale * 0.001);
+            fdnDelay_[c] = std::clamp<size_t>(d, 4, fdnMask_ - 2);
         }
 
-        // Dense warm cabinet feedback (always strictly passive < 0.78)
-        fdnFeedback_ = isUpright ? (0.64f - 0.06f * lid) : (0.74f - 0.05f * lid);
-        fdnDampCoeff_ = isUpright ? (0.15f + 0.24f * lid) : (0.18f + 0.32f * lid);
+        float fbBoost = (material == BoardMaterial::SpruceWood) ? 0.0f : 0.07f;
+        fdnFeedback_ = std::clamp((isUpright ? (0.64f - 0.06f * lid) : (0.74f - 0.05f * lid)) + fbBoost, 0.35f, 0.84f);
+        fdnDampCoeff_ = (material == BoardMaterial::GlassCrystal)
+                            ? (0.45f + 0.40f * lid)
+                            : (isUpright ? (0.15f + 0.24f * lid) : (0.18f + 0.32f * lid));
 
-        // Lid / Panel direct radiation lowpass
-        const float lidCutoffHz = isUpright
-                                      ? (1600.0f + 6800.0f * lid * lid)
-                                      : (2000.0f + 9200.0f * lid * lid);
+        const float lidCutoffHz = (material == BoardMaterial::GlassCrystal)
+                                      ? (3200.0f + 12000.0f * lid * lid)
+                                      : (isUpright ? (1600.0f + 6800.0f * lid * lid)
+                                                   : (2000.0f + 9200.0f * lid * lid));
         const float rc = 1.0f / (6.2831853f * lidCutoffHz);
         const float dt = static_cast<float>(1.0 / sampleRate_);
-        lidLpAlpha_ = std::clamp(dt / (rc + dt), 0.05f, 0.90f);
+        lidLpAlpha_ = std::clamp(dt / (rc + dt), 0.05f, 0.92f);
     }
 
     void processSample(float inL, float inR, const GlobalParams& params, float& outL, float& outR) {
-        updateProfile(params.model, params.lidPosition);
+        updateProfile(params.model, params.lidPosition, params.pianoScale, params.boardMaterial);
 
         const float bodyMix = std::clamp(params.bodyResonance, 0.0f, 1.0f);
 
@@ -232,6 +253,8 @@ private:
 
     PianoModel lastModel_ = PianoModel::Upright; // force initial update
     float lastLid_ = -1.0f;
+    float lastScale_ = -1.0f;
+    BoardMaterial lastMaterial_ = BoardMaterial::GlassCrystal;
 };
 
 } // namespace bokontep

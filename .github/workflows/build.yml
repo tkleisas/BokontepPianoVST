@@ -30,10 +30,12 @@ jobs:
       - name: Build
         run: cmake --build build -j$(nproc)
 
-      - name: Run CLI DSP smoke tests
+      - name: Run DSP test suite & CLI smoke tests
         run: |
+          ctest --test-dir build --output-on-failure
           ./build/bokontep_render_cli test_grand.wav
           ./build/bokontep_render_cli test_prepared.wav --prepared
+          ./build/bokontep_render_cli test_surreal.wav --surreal
 
       - name: Package Linux Release Archive
         run: |
@@ -62,10 +64,12 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Run CLI DSP smoke tests
+      - name: Run DSP test suite & CLI smoke tests
         run: |
+          ctest --test-dir build -C Release --output-on-failure
           .\build\Release\bokontep_render_cli.exe test_grand.wav
           .\build\Release\bokontep_render_cli.exe test_prepared.wav --prepared
+          .\build\Release\bokontep_render_cli.exe test_surreal.wav --surreal
 
       - name: Package Windows Release Archive
         shell: pwsh

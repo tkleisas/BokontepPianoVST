@@ -16,8 +16,8 @@ namespace bokontep {
 class PianoEngine {
 public:
     static constexpr size_t kMaxVoices = 64;
-    static constexpr int kFirstNote = 21;
-    static constexpr int kNumKeys = 88;
+    static constexpr int kFirstNote = kFirstMidiNote;
+    static constexpr int kNumKeys = kNumPianoKeys;
 
     void prepare(double sampleRate) {
         sampleRate_ = sampleRate;
@@ -41,8 +41,12 @@ public:
 
     void setGlobalParams(const GlobalParams& params) {
         params_ = params;
-        harp_.updateTuning(params_.model, params_.stretchTuning, params_.decay);
-        enclosure_.updateProfile(params_.model, params_.lidPosition);
+        harp_.updateTuning(params_);
+        enclosure_.updateProfile(params_.model, params_.lidPosition, params_.pianoScale, params_.boardMaterial);
+    }
+
+    void fillSympatheticVisualBands(std::array<float, SympatheticHarp::kVisBands>& bands) const {
+        harp_.fillVisualBands(bands);
     }
 
     void setAllPrepSlots(const std::array<KeyPrepSlot, kNumKeys>& slots) {

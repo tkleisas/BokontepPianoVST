@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(BokontepPianoVST VERSION 0.1.0 LANGUAGES C CXX)
+project(BokontepPianoVST VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(BOKONTEP_BUILD_PLUGIN "Build JUCE audio plugins (VST3, LV2, CLAP, Standalone)" ON)
 option(BOKONTEP_BUILD_CLAP "Build CLAP plugin via clap-juce-extensions" ON)
 option(BOKONTEP_BUILD_CLI "Build headless WAV render CLI" ON)
+option(BOKONTEP_BUILD_TESTS "Build automated DSP unit & stress test suite" ON)
 
 # ------------------------------------------------------------------------------
 # Pure C++ DSP library (no JUCE dependency)
@@ -32,6 +33,23 @@ if(BOKONTEP_BUILD_CLI)
     else()
         target_compile_options(bokontep_render_cli PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+endif()
+
+# ------------------------------------------------------------------------------
+# Automated DSP Unit & Stress Test Suite (CTest)
+# ------------------------------------------------------------------------------
+if(BOKONTEP_BUILD_TESTS)
+    enable_testing()
+    add_executable(bokontep_dsp_tests
+        tests/dsp_tests.cpp
+    )
+    target_link_libraries(bokontep_dsp_tests PRIVATE bokontep_dsp)
+    if(MSVC)
+        target_compile_options(bokontep_dsp_tests PRIVATE /W4 /O2)
+    else()
+        target_compile_options(bokontep_dsp_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME BokontepDspTests COMMAND bokontep_dsp_tests)
 endif()
 
 # ------------------------------------------------------------------------------
