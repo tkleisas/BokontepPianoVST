@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PedalState.h"
+#include "PianoConstants.h"
 #include "PianoParameters.h"
 
 #include <algorithm>
@@ -10,21 +11,19 @@
 
 namespace bokontep {
 
-// 88-string Tunable Sympathetic Resonance Harp (MIDI 21..108).
-// Supports:
-//  - Natural 88-key piano sympathetic resonance (sustain, half-pedal, silently held keys, undamped treble)
-//  - Transposed sympathetic shimmer (-24..+24 semitones)
-//  - Scale/Drone Lock modes (Open Fifths, Major/Minor Pentatonic, Sitar/Taraf) with Root & Drone Sustain
-//  - 24-band live energy telemetry for the UI Sympathetic Harp Visualizer
+// Optimized 88-string Tunable Sympathetic Resonance Harp (Block-based, L1-cache friendly):
+// - Computes damper, prep muting, and stereo panning once per sub-block per string
+// - Keeps per-string delay line & filter state in registers across the entire sub-block
+// - Skips silent damped strings for the entire block in a single branch
 class SympatheticHarp {
 public:
-    static constexpr int kFirstNote = 21;
-    static constexpr int kNumKeys = 88;
+    static constexpr int kFirstNote = kFirstMidiNote;
+    static constexpr int kNumKeys = kNumPianoKeys;
     static constexpr int kVisBands = 24;
+    static constexpr int kMaxSubBlock = 64;
 
     void prepare(double sampleRate) {
         sampleRate_ = sampleRate;
-        // Allocate enough delay for lowest possible transposed sympathetic string (24 Hz)
         const size_t maxBassSamples = static_cast<size_t>(sampleRate / 22.0) + 16;
         for (int i = 0; i < kNumKeys; ++i) {
             const int midiNote = kFirstNote + i;
@@ -57,7 +56,7 @@ public:
         static constexpr int kFifths[2]   = {0, 7};
         static constexpr int kMajPent[5]  = {0, 2, 4, 7, 9};
         static constexpr int kMinPent[5]  = {0, 3, 5, 7, 10};
-        static constexpr int kSitar[7]    = {0, 2, 4, 6, 7, 9, 11}; // Raga Yaman / Taraf
+        static constexpr int kSitar[7]    = {0, 2, 4, 6, 7, 9, 11};
 
         const int* scale = kFifths;
         int len = 2;
@@ -109,14 +108,14 @@ public:
             const int midiNote = kFirstNote + i;
             const float keyPos = static_cast<float>(i) / 87.0f;
 
-            // Apply scale lock + transpose
             int targetNote = quantizeNoteToScale(midiNote, params.sympMode, params.sympRoot);
             if (params.sympMode != SympatheticMode::Natural) {
                 targetNote += std::clamp(params.sympTranspose, -24, 24);
             }
-            targetNote = std::clamp(targetNote, 21, 114);
+            targetNote = std::clamp(targetNote, kFirstMidiNote, 114);
 
-            const float stretchCents = computeRailsbackCents(std::clamp(targetNote, 21, 108), isUpright, params.stretchTuning);
+            const float stretchCents = computeRailsbackCents(
+                std::clamp(targetNote, kFirstMidiNote, kLastMidiNote), isUpright, params.stretchTuning);
             const float totalSemitones = (static_cast<float>(targetNote) - 69.0f) + (stretchCents / 100.0f);
             const float freq = std::clamp(440.0f * std::pow(2.0f, totalSemitones / 12.0f),
                                           26.0f, static_cast<float>(sampleRate_ * 0.40));
@@ -130,46 +129,54 @@ public:
             const float loopGain = std::clamp(std::pow(10.0f, -3.0f / cycles), 0.90f, 0.9993f);
 
             auto& s = strings_[static_cast<size_t>(i)];
-            s.setParameters(delaySamples, loopGain, lpCoeff, midiNote <= 88, keyPos);
+            s.setParameters(delaySamples, loopGain, lpCoeff, midiNote <= kLastDampedKey, keyPos);
         }
     }
 
-    void processSample(float bridgeInput,
-                       const PedalState& pedals,
-                       const GlobalParams& params,
-                       const std::array<KeyPrepSlot, kNumKeys>& prepSlots,
-                       float& outL,
-                       float& outR) {
+    // Block-based processing (numSamples <= kMaxSubBlock): adds sympathetic resonance into outL/outR.
+    void processBlock(const float* bridgeIn,
+                      const PedalState& pedals,
+                      const GlobalParams& params,
+                      const std::array<KeyPrepSlot, kNumKeys>& prepSlots,
+                      float* outL,
+                      float* outR,
+                      int numSamples) {
         const float sympAmount = std::clamp(params.sympathetic, 0.0f, 1.0f);
-        if (sympAmount <= 0.001f) {
-            outL = 0.0f;
-            outR = 0.0f;
+        if (sympAmount <= 0.001f || numSamples <= 0) {
             return;
         }
 
-        const float hp = bridgeInput - inHpX1_ + 0.991f * inHpY1_;
-        inHpX1_ = bridgeInput;
-        inHpY1_ = hp;
-
         const bool isUpright = (params.model == PianoModel::Upright);
         const float lpAlpha = isUpright ? 0.32f : 0.44f;
-        inLp_ += lpAlpha * (hp - inLp_);
-
         const float modelCoupling = isUpright ? 0.012f : 0.017f;
-        const float excitation = inLp_ * modelCoupling * sympAmount;
+        const float baseCoupling = modelCoupling * sympAmount;
 
-        float sumL = 0.0f;
-        float sumR = 0.0f;
+        // 1. Pre-filter bridge excitation once for the whole block
+        float exciteBuf[kMaxSubBlock];
+        float hpX = inHpX1_, hpY = inHpY1_, lp = inLp_;
+        for (int n = 0; n < numSamples; ++n) {
+            const float x = bridgeIn[n];
+            const float hp = x - hpX + 0.991f * hpY;
+            hpX = x;
+            hpY = hp;
+            lp += lpAlpha * (hp - lp);
+            exciteBuf[n] = lp * baseCoupling;
+        }
+        inHpX1_ = hpX;
+        inHpY1_ = hpY;
+        inLp_ = lp;
+
+        float sumL[kMaxSubBlock] = {};
+        float sumR[kMaxSubBlock] = {};
+
         const float width = std::clamp(params.stereoWidth, 0.0f, 1.0f);
         const float droneLift = std::clamp(params.sympDrone, 0.0f, 1.0f);
 
+        // 2. Outer loop over 88 strings, inner loop over samples (keeps string delay line hot in L1!)
         for (int i = 0; i < kNumKeys; ++i) {
             auto& s = strings_[static_cast<size_t>(i)];
             const int midiNote = kFirstNote + i;
-            float damper = pedals.getDamperAmount(midiNote, s.hasDamper);
-
-            // Drone Sustain lifts sympathetic dampers even without holding the sustain pedal
-            damper *= (1.0f - droneLift);
+            float damper = pedals.getDamperAmount(midiNote, s.hasDamper) * (1.0f - droneLift);
 
             const auto& prep = prepSlots[static_cast<size_t>(i)];
             if (prep.type == PrepType::FeltMute) {
@@ -180,30 +187,64 @@ public:
                 continue;
             }
 
-            const float effExcite = excitation * (1.0f - 0.92f * damper);
-            const float y = s.step(effExcite, damper);
-
+            const float exciteScale = 1.0f - 0.92f * damper;
+            const float effGain = s.loopGain * ((damper > 0.001f) ? (1.0f - 0.16f * damper * damper) : 1.0f);
             const float pan = (s.keyPos * 2.0f - 1.0f) * 0.72f * width;
             const float gR = 0.5f * (1.0f + pan);
             const float gL = 1.0f - gR;
-            sumL += y * gL;
-            sumR += y * gR;
+
+            float* __restrict buf = s.buf.data();
+            const size_t mask = s.mask;
+            size_t wIdx = s.writeIdx;
+            const size_t intDelay = s.intDelay;
+            const float frac = s.frac;
+            const float lpC = s.lpCoeff;
+            float lpSt = s.lpState;
+            float eng = s.energy;
+
+            for (int n = 0; n < numSamples; ++n) {
+                const size_t idx0 = (wIdx - intDelay) & mask;
+                const size_t idx1 = (idx0 - 1) & mask;
+                const float delayed = buf[idx0] + frac * (buf[idx1] - buf[idx0]);
+
+                lpSt += lpC * (delayed - lpSt);
+                const float next = lpSt * effGain + exciteBuf[n] * exciteScale;
+
+                buf[wIdx] = (std::abs(next) < 1.0e-18f) ? 0.0f : next;
+                wIdx = (wIdx + 1) & mask;
+
+                eng = eng * 0.997f + std::abs(delayed) * 0.003f;
+                sumL[n] += delayed * gL;
+                sumR[n] += delayed * gR;
+            }
+
+            s.writeIdx = wIdx;
+            s.lpState = lpSt;
+            s.energy = eng;
         }
 
-        const float dcL = sumL - outDcXL_ + 0.996f * outDcYL_;
-        outDcXL_ = sumL;
-        outDcYL_ = dcL;
-
-        const float dcR = sumR - outDcXR_ + 0.996f * outDcYR_;
-        outDcXR_ = sumR;
-        outDcYR_ = dcR;
-
+        // 3. DC block & mix into outL/outR
         const float outScale = 0.48f * sympAmount;
-        outL = dcL * outScale;
-        outR = dcR * outScale;
+        float dcXL = outDcXL_, dcYL = outDcYL_;
+        float dcXR = outDcXR_, dcYR = outDcYR_;
+        for (int n = 0; n < numSamples; ++n) {
+            const float dcL = sumL[n] - dcXL + 0.996f * dcYL;
+            dcXL = sumL[n];
+            dcYL = dcL;
+
+            const float dcR = sumR[n] - dcXR + 0.996f * dcYR;
+            dcXR = sumR[n];
+            dcYR = dcR;
+
+            outL[n] += dcL * outScale;
+            outR[n] += dcR * outScale;
+        }
+        outDcXL_ = dcXL;
+        outDcYL_ = dcYL;
+        outDcXR_ = dcXR;
+        outDcYR_ = dcYR;
     }
 
-    // Aggregates the 88 sympathetic string energies into 24 visual harp bins for UI telemetry.
     void fillVisualBands(std::array<float, kVisBands>& bands) const {
         bands.fill(0.0f);
         for (int i = 0; i < kNumKeys; ++i) {
@@ -253,27 +294,6 @@ private:
             lpCoeff = lp;
             hasDamper = damper;
             keyPos = pos;
-        }
-
-        inline float step(float input, float damper) {
-            const size_t idx0 = (writeIdx - intDelay) & mask;
-            const size_t idx1 = (idx0 - 1) & mask;
-            const float delayed = buf[idx0] + frac * (buf[idx1] - buf[idx0]);
-
-            lpState += lpCoeff * (delayed - lpState);
-
-            const float dampAtten = (damper > 0.001f) ? (1.0f - 0.16f * damper * damper) : 1.0f;
-            float next = lpState * loopGain * dampAtten + input;
-
-            if (std::abs(next) < 1.0e-18f) {
-                next = 0.0f;
-            }
-
-            buf[writeIdx] = next;
-            writeIdx = (writeIdx + 1) & mask;
-
-            energy = energy * 0.997f + std::abs(delayed) * 0.003f;
-            return delayed;
         }
     };
 

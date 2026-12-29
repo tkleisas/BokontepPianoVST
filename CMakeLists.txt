@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(BokontepPianoVST VERSION 0.2.0 LANGUAGES C CXX)
+project(BokontepPianoVST VERSION 0.2.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -125,9 +125,9 @@ if(BOKONTEP_BUILD_PLUGIN)
     )
 
     if(MSVC)
-        target_compile_options(BokontepPiano PRIVATE /W4)
+        target_compile_options(BokontepPiano PRIVATE /W4 $<$<CONFIG:Release>:/O2 /fp:fast>)
     else()
-        target_compile_options(BokontepPiano PRIVATE -Wall -Wextra)
+        target_compile_options(BokontepPiano PRIVATE -Wall -Wextra $<$<CONFIG:Release>:-O3 -fno-math-errno -fno-trapping-math>)
     endif()
 
     if(BOKONTEP_BUILD_CLAP)

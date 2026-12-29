@@ -147,31 +147,37 @@ public:
     }
 
     void processBlock(float* outL, float* outR, int numSamples) {
+        constexpr int kSubBlock = SympatheticHarp::kMaxSubBlock;
         const float gain = params_.masterGain;
-        for (int i = 0; i < numSamples; ++i) {
-            float voiceL = 0.0f;
-            float voiceR = 0.0f;
-            float bridgeSum = 0.0f;
 
+        int offset = 0;
+        while (offset < numSamples) {
+            const int n = std::min(kSubBlock, numSamples - offset);
+
+            float bufL[kSubBlock] = {};
+            float bufR[kSubBlock] = {};
+            float bridgeBuf[kSubBlock] = {};
+
+            // 1. Block-process all active voices (L1-cache hot SoA SIMD)
             for (auto& v : voices_) {
                 if (v.isActive()) {
-                    v.processSample(pedals_, voiceL, voiceR, bridgeSum);
+                    v.processBlock(pedals_, bufL, bufR, bridgeBuf, n);
                 }
             }
 
-            // 88-string Sympathetic Harp excited by the summed bridge signal
-            float sympL = 0.0f;
-            float sympR = 0.0f;
-            harp_.processSample(bridgeSum, pedals_, params_, prepSlots_, sympL, sympR);
+            // 2. Block-process 88-string Sympathetic Harp
+            harp_.processBlock(bridgeBuf, pedals_, params_, prepSlots_, bufL, bufR, n);
 
-            // Soundboard modal bank + FDN enclosure (Grand lid / Upright cabinet)
-            float encL = 0.0f;
-            float encR = 0.0f;
-            enclosure_.processSample(voiceL + sympL, voiceR + sympR, params_, encL, encR);
+            // 3. Block-process 32-mode Soundboard + 8-channel Hadamard FDN
+            enclosure_.processBlock(bufL, bufR, params_, n);
 
-            // Gentle soft-clip safety stage
-            outL[i] = std::tanh(encL * gain);
-            outR[i] = std::tanh(encR * gain);
+            // 4. Master gain & gentle soft-clip safety stage
+            for (int i = 0; i < n; ++i) {
+                outL[offset + i] = std::tanh(bufL[i] * gain);
+                outR[offset + i] = std::tanh(bufR[i] * gain);
+            }
+
+            offset += n;
         }
     }
 

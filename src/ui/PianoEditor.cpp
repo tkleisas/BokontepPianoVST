@@ -220,7 +220,8 @@ void BokontepPianoEditor::timerCallback() {
     }
 
     physicsStrip_.tick();
-    repaint();
+    // Only repaint the header telemetry/meter region at 30 Hz instead of the entire 1000x610 window!
+    repaint(getWidth() - 230, 0, 230, 56);
 }
 
 void BokontepPianoEditor::paint(juce::Graphics& g) {

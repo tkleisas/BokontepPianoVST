@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PedalState.h"
+#include "PianoConstants.h"
 #include "PianoParameters.h"
 
 #include <algorithm>
@@ -10,11 +11,12 @@
 
 namespace bokontep {
 
-// Pianoteq-style Modal Piano Voice with Extended/Surreal Physics:
+// Optimized Modal Piano Voice (SoA + Block Processing + SIMD-friendly phasors + Partial Pruning):
 // - Up to 32 paired Prompt (vertical) + Singing (horizontal/unison) complex phasor modes
-// - Exact stiff-string inharmonicity + Piano Scale (0.25x Micro .. 4.0x Giant) + Inharmonicity Warp (-1..+1)
-// - 4 Exciters: Hammer (acoustic felt), Plucked (harpsichord/harp), Bowed (continuous rosin), E-Bow (magnetic swell)
-// - Full per-key Prepared Piano support (Felt/Mute, Bolt/Screw mode shifting + rattle, Tack)
+// - Structure-of-Arrays layout aligned to 32 bytes for automatic SSE/AVX vectorization
+// - Pre-multiplied undamped rotation matrices (saves 128 multiplies/voice/sample)
+// - Automatic trailing partial pruning as high harmonics decay into silence
+// - Full 4-exciter (Hammer/Plucked/Bowed/E-Bow) & Prepared Piano support
 class PianoVoice {
 public:
     static constexpr int kMaxPartials = 32;
@@ -28,6 +30,7 @@ public:
         active_ = false;
         midiNote_ = -1;
         numPartials_ = 0;
+        drivePartialCount_ = 0;
         ageSamples_ = 0;
         smoothedDamper_ = 0.0f;
         energy_ = 0.0f;
@@ -39,11 +42,11 @@ public:
         thumpHpY_ = 0.0f;
         rattleHpX_ = 0.0f;
         rattleHpY_ = 0.0f;
-        for (auto& m : modes_) {
-            m.reA = m.imA = 0.0f;
-            m.reB = m.imB = 0.0f;
-            m.driveWeight = 0.0f;
-        }
+        reA_.fill(0.0f);
+        imA_.fill(0.0f);
+        reB_.fill(0.0f);
+        imB_.fill(0.0f);
+        driveWeight_.fill(0.0f);
     }
 
     void noteOn(int midiNote,
@@ -62,7 +65,7 @@ public:
 
         physics_ = computeKeyPhysics(midiNote, params);
         const bool isUpright = (params.model == PianoModel::Upright);
-        const float keyPos = std::clamp((static_cast<float>(midiNote) - 21.0f) / 87.0f, 0.0f, 1.0f);
+        const float keyPos = midiToKeyPos01(midiNote);
         const float vel = std::clamp(velocity, 0.01f, 1.0f);
         const float unaCorda = pedals.getUnaCorda();
         const float scale = std::clamp(params.pianoScale, 0.25f, 4.0f);
@@ -77,18 +80,12 @@ public:
             effHardness *= (1.0f - 0.38f * unaCorda);
         }
 
-        // Physical piano inharmonicity B(keyPos) scaled by Piano Scale:
-        // Longer strings (scale > 1) -> much lower B (purer, massive grand harmonics);
-        // Shorter micro strings (scale < 1) -> much higher B (bell/celesta/toy piano!).
         const float baseB = (0.00009f * std::pow(1.0f - keyPos, 2.0f) +
                              0.00018f * std::pow(10.0f, 1.85f * keyPos));
         const float userInharm = 0.25f + 1.5f * std::clamp(params.inharmonicity, 0.0f, 1.0f);
-        const float scaleInharm = 1.0f / (scale * scale); // B scales as 1/L^2 physically!
+        const float scaleInharm = 1.0f / (scale * scale);
         float B = baseB * userInharm * (isUpright ? 1.42f : 1.0f) * scaleInharm;
 
-        // Extended Inharmonicity Warp [-1..+1]:
-        //   > 0: pushes B massively positive -> bells, chimes, glass bars
-        //   < 0: bends B negative -> impossible hollow/alien tones (partials bend flat!)
         const float warp = std::clamp(params.inharmonicityWarp, -1.0f, 1.0f);
         if (warp > 0.01f) {
             B += 0.028f * warp * warp;
@@ -96,7 +93,6 @@ public:
             B = -0.0045f * warp * warp;
         }
 
-        // Hammer / Exciter contact duration tau (seconds)
         float tauMs = (3.4f - 2.35f * std::pow(effVel, 0.72f)) * (1.35f - 0.72f * effHardness);
         tauMs *= (1.25f - 0.50f * keyPos);
         if (exciterMode_ == ExciterMode::Plucked) {
@@ -133,10 +129,10 @@ public:
         damperSmoothAlpha_ = std::clamp(1.0f / static_cast<float>(sampleRate_ * 0.020), 0.0004f, 0.05f);
 
         int count = 0;
-        constexpr float kTwoPi = 6.28318530718f;
+        int maxDriven = 0;
         const float invSr = static_cast<float>(1.0 / sampleRate_);
-
         const float velGain = 0.065f + 0.52f * std::pow(effVel, 1.45f);
+
         bowVelocity_ = effVel;
         bowEnv_ = isRestrike ? bowEnv_ : 0.0f;
         bowAttackAlpha_ = (exciterMode_ == ExciterMode::EBow)
@@ -144,21 +140,19 @@ public:
                               : std::clamp(1.0f / static_cast<float>(sampleRate_ * 0.095), 0.0001f, 0.02f);
         bowReleaseAlpha_ = std::clamp(1.0f / static_cast<float>(sampleRate_ * 0.035), 0.0002f, 0.03f);
 
-        // Continuous exciters (Bowed / E-Bow) start softly and swell up while the key is held
         const float initImpulseScale = (exciterMode_ == ExciterMode::Bowed) ? 0.14f
                                        : (exciterMode_ == ExciterMode::EBow) ? 0.06f
                                                                              : 1.0f;
 
         for (int k = 1; k <= kMaxPartials; ++k) {
             const float kf = static_cast<float>(k);
-            // Safe sqrt even for negative B (clamped at 0.12 so alien partials bend flat cleanly!)
             const float stiffTerm = std::max(0.12f, 1.0f + B * kf * kf);
             float fk = kf * f0 * std::sqrt(stiffTerm);
 
             if (prep.type == PrepType::Bolt) {
                 const float inten = std::clamp(prep.intensity, 0.0f, 1.0f);
                 const float pos = std::clamp(prep.position, 0.08f, 0.48f);
-                const float nodeFactor = std::sin(3.14159265f * kf * pos);
+                const float nodeFactor = std::sin(kPi * kf * pos);
                 fk *= (1.0f + inten * 0.28f * nodeFactor * (k % 2 == 0 ? 1.0f : -0.75f));
             }
 
@@ -166,15 +160,15 @@ public:
                 break;
             }
 
-            auto& m = modes_[static_cast<size_t>(count)];
+            const size_t idx = static_cast<size_t>(count);
 
-            const float strikeComb = std::abs(std::sin(3.14159265f * kf * beta));
+            const float strikeComb = std::abs(std::sin(kPi * kf * beta));
             const float strikeAmp = (exciterMode_ == ExciterMode::Plucked)
-                                        ? (0.06f + 0.94f * strikeComb) // sharper pluck comb
+                                        ? (0.06f + 0.94f * strikeComb)
                                         : (0.14f + 0.86f * strikeComb);
 
             const float ratio = fk / hammerCutoffHz;
-            float specAmp = 1.0f / (1.0f + std::pow(ratio, 2.2f));
+            const float specAmp = 1.0f / (1.0f + std::pow(ratio, 2.2f));
             const float bassRad = std::clamp(fk / (fk + 75.0f / std::sqrt(scale)), 0.28f, 1.0f);
 
             const float slopeExp = (exciterMode_ == ExciterMode::Plucked) ? 0.58f : 0.72f;
@@ -186,14 +180,10 @@ public:
                 partialAmp *= std::exp(-0.42f * inten * (kf - 1.0f));
             } else if (prep.type == PrepType::Tack) {
                 const float inten = std::clamp(prep.intensity, 0.0f, 1.0f);
-                if (k >= 3) {
-                    partialAmp *= (1.0f + 1.35f * inten);
-                }
+                if (k >= 3) partialAmp *= (1.0f + 1.35f * inten);
             } else if (prep.type == PrepType::Bolt) {
                 const float inten = std::clamp(prep.intensity, 0.0f, 1.0f);
-                if (k >= 2 && k <= 10) {
-                    partialAmp *= (1.0f + 0.55f * inten);
-                }
+                if (k >= 2 && k <= 10) partialAmp *= (1.0f + 0.55f * inten);
             }
 
             const float freqDecayFactor = 1.0f / (1.0f + 0.18f * std::pow(fk / 440.0f, 1.45f));
@@ -211,11 +201,10 @@ public:
                 t60Sing   *= (1.0f - 0.25f * inten);
             }
 
-            m.rA = std::exp(-6.907755f / (static_cast<float>(sampleRate_) * t60Prompt));
-            m.rB = std::exp(-6.907755f / (static_cast<float>(sampleRate_) * t60Sing));
-
+            const float rA = std::exp(-6.907755f / (static_cast<float>(sampleRate_) * t60Prompt));
+            const float rB = std::exp(-6.907755f / (static_cast<float>(sampleRate_) * t60Sing));
             const float dampT60 = std::max(0.045f, baseReleaseT60 / (1.0f + 0.12f * kf));
-            m.rDamp = std::exp(-6.907755f / (static_cast<float>(sampleRate_) * dampT60));
+            const float rDamp = std::exp(-6.907755f / (static_cast<float>(sampleRate_) * dampT60));
 
             const float wA = kTwoPi * fk * invSr;
             const float beatScale = isMultiString ? (0.65f + 0.70f * nextRand01()) : 0.28f;
@@ -223,24 +212,37 @@ public:
             const float fkB = fk * (1.0f + beatSign * detuneRatio * beatScale);
             const float wB = kTwoPi * std::min(fkB, nyquistLimit) * invSr;
 
-            m.cosA = std::cos(wA);
-            m.sinA = std::sin(wA);
-            m.cosB = std::cos(wB);
-            m.sinB = std::sin(wB);
+            const float cosA = std::cos(wA);
+            const float sinA = std::sin(wA);
+            const float cosB = std::cos(wB);
+            const float sinB = std::sin(wB);
 
-            // Continuous drive weights for Bowed & E-Bow modes
+            cosA_[idx] = cosA;
+            sinA_[idx] = sinA;
+            cosB_[idx] = cosB;
+            sinB_[idx] = sinB;
+            rA_[idx] = rA;
+            rB_[idx] = rB;
+            rDamp_[idx] = rDamp;
+
+            // Pre-multiplied undamped rotation coefficients (hot path saves 4 muls/mode/sample!)
+            cUndampA_[idx] = cosA * rA;
+            sUndampA_[idx] = sinA * rA;
+            cUndampB_[idx] = cosB * rB;
+            sUndampB_[idx] = sinB * rB;
+
+            float dw = 0.0f;
             if (exciterMode_ == ExciterMode::Bowed) {
-                // Rosin bow drives fundamental + rich odd/even upper harmonics
-                m.driveWeight = partialAmp * (k <= 12 ? 1.0f : 0.45f) * 0.0022f;
+                dw = partialAmp * (k <= 12 ? 1.0f : 0.45f) * 0.0022f;
             } else if (exciterMode_ == ExciterMode::EBow) {
-                // Magnetic E-Bow drives fundamental + 2nd + 3rd harmonic cleanly (singing harmonic bloom!)
-                if (k == 1)      m.driveWeight = partialAmp * 0.0018f;
-                else if (k == 2) m.driveWeight = partialAmp * 0.0013f;
-                else if (k == 3) m.driveWeight = partialAmp * 0.0007f;
-                else if (k == 4) m.driveWeight = partialAmp * 0.00025f;
-                else             m.driveWeight = 0.0f;
-            } else {
-                m.driveWeight = 0.0f;
+                if (k == 1)      dw = partialAmp * 0.0018f;
+                else if (k == 2) dw = partialAmp * 0.0013f;
+                else if (k == 3) dw = partialAmp * 0.0007f;
+                else if (k == 4) dw = partialAmp * 0.00025f;
+            }
+            driveWeight_[idx] = dw;
+            if (dw > 0.0f) {
+                maxDriven = count + 1;
             }
 
             const float ampTotal = partialAmp * velGain * initImpulseScale;
@@ -252,21 +254,21 @@ public:
 
             const float phaseB = nextRand01() * kTwoPi;
             if (!isRestrike) {
-                m.reA = 0.0f;
-                m.imA = ampA;
-                m.reB = std::cos(phaseB) * ampB * 0.25f;
-                m.imB = std::sin(phaseB) * ampB;
+                reA_[idx] = 0.0f;
+                imA_[idx] = ampA;
+                reB_[idx] = std::cos(phaseB) * ampB * 0.25f;
+                imB_[idx] = std::sin(phaseB) * ampB;
             } else {
-                m.imA += ampA;
-                m.imB += ampB * 0.85f;
+                imA_[idx] += ampA;
+                imB_[idx] += ampB * 0.85f;
             }
 
             ++count;
         }
 
         numPartials_ = count;
+        drivePartialCount_ = maxDriven;
 
-        // Mechanical onset knock (Hammer = warm wood knock, Plucked = tiny crisp plectrum click, Bowed/EBow = none)
         const float unaSoft = 1.0f - 0.35f * unaCorda;
         if (exciterMode_ == ExciterMode::Hammer) {
             thumpEnv_ = (0.032f + 0.11f * std::pow(effVel, 1.4f)) * unaSoft;
@@ -286,128 +288,182 @@ public:
         rngState_ = static_cast<uint32_t>(midiNote * 2654435761u ^ static_cast<uint32_t>(triggerStamp * 1013904223u)) | 1u;
 
         const float pan = (keyPos * 2.0f - 1.0f) * 0.72f * std::clamp(params.stereoWidth, 0.0f, 1.0f);
-        const float angle = (pan + 1.0f) * 0.25f * 3.1415926535f;
+        const float angle = (pan + 1.0f) * 0.25f * kPi;
         panL_ = std::cos(angle);
         panR_ = std::sin(angle);
 
         voiceGain_ = 1.15f - 0.18f * keyPos;
     }
 
-    void processSample(const PedalState& pedals, float& outL, float& outR, float& bridgeSum) {
-        if (!active_) {
+    // Block-based processing (up to 64 samples): keeps SoA arrays hot in L1 cache and
+    // enables full SSE/AVX auto-vectorization across modal partials!
+    void processBlock(const PedalState& pedals,
+                      float* outL,
+                      float* outR,
+                      float* bridgeBuf,
+                      int numSamples) {
+        if (!active_ || numSamples <= 0) {
             return;
         }
 
         const float targetDamper = pedals.getDamperAmount(midiNote_, physics_.hasDamper);
-        smoothedDamper_ += damperSmoothAlpha_ * (targetDamper - smoothedDamper_);
-        const float d = smoothedDamper_;
-        const bool isDamping = (d > 0.001f);
+        // Smooth damper once at block midpoint (~1.3 ms resolution at 48 kHz -> zero audible stepping)
+        const float blockAlpha = 1.0f - std::pow(1.0f - damperSmoothAlpha_, static_cast<float>(numSamples));
+        smoothedDamper_ += blockAlpha * (targetDamper - smoothedDamper_);
 
-        // Continuous excitation envelope for Bowed & E-Bow modes (active while key is held)
+        const bool isDamping = (smoothedDamper_ > 0.001f);
         const bool isContinuous = (exciterMode_ == ExciterMode::Bowed || exciterMode_ == ExciterMode::EBow);
-        float bowDrive = 0.0f;
-        float bowRosinNoise = 0.0f;
-        if (isContinuous) {
-            const bool held = pedals.isKeyHeld(midiNote_);
-            const float targetBow = held ? (0.30f + 0.70f * bowVelocity_) : 0.0f;
-            const float alpha = held ? bowAttackAlpha_ : bowReleaseAlpha_;
-            bowEnv_ += alpha * (targetBow - bowEnv_);
-            bowDrive = bowEnv_;
+        const int count = numPartials_;
 
-            if (exciterMode_ == ExciterMode::Bowed && bowDrive > 0.002f) {
+        // Choose rotation tables once per block (undamped uses pre-multiplied tables directly!)
+        const float* cA = cUndampA_.data();
+        const float* sA = sUndampA_.data();
+        const float* cB = cUndampB_.data();
+        const float* sB = sUndampB_.data();
+
+        alignas(32) float cDampA[kMaxPartials];
+        alignas(32) float sDampA[kMaxPartials];
+        alignas(32) float cDampB[kMaxPartials];
+        alignas(32) float sDampB[kMaxPartials];
+
+        if (isDamping) {
+            const float d2 = smoothedDamper_ * smoothedDamper_;
+            for (int i = 0; i < count; ++i) {
+                const float gA = rA_[static_cast<size_t>(i)] +
+                                 (rDamp_[static_cast<size_t>(i)] - rA_[static_cast<size_t>(i)]) * d2;
+                const float gB = rB_[static_cast<size_t>(i)] +
+                                 (rDamp_[static_cast<size_t>(i)] - rB_[static_cast<size_t>(i)]) * d2;
+                cDampA[i] = cosA_[static_cast<size_t>(i)] * gA;
+                sDampA[i] = sinA_[static_cast<size_t>(i)] * gA;
+                cDampB[i] = cosB_[static_cast<size_t>(i)] * gB;
+                sDampB[i] = sinB_[static_cast<size_t>(i)] * gB;
+            }
+            cA = cDampA;
+            sA = sDampA;
+            cB = cDampB;
+            sB = sDampB;
+        }
+
+        const bool held = isContinuous && pedals.isKeyHeld(midiNote_);
+        const bool hasRattle = (prep_.type != PrepType::None && prep_.rattle > 0.01f);
+        const float rattleAmt = std::clamp(prep_.rattle, 0.0f, 1.0f);
+        const float rattleThresh = 0.020f * (1.15f - 0.75f * rattleAmt);
+        const float gainL = voiceGain_ * panL_;
+        const float gainR = voiceGain_ * panR_;
+
+        float* __restrict reA = reA_.data();
+        float* __restrict imA = imA_.data();
+        float* __restrict reB = reB_.data();
+        float* __restrict imB = imB_.data();
+
+        for (int n = 0; n < numSamples; ++n) {
+            float sum = 0.0f;
+
+            // Branchless SIMD-vectorizable inner modal rotation loop
+            for (int i = 0; i < count; ++i) {
+                const float rA = reA[i];
+                const float iA = imA[i];
+                const float nReA = rA * cA[i] - iA * sA[i];
+                const float nImA = rA * sA[i] + iA * cA[i];
+                reA[i] = nReA;
+                imA[i] = nImA;
+
+                const float rB = reB[i];
+                const float iB = imB[i];
+                const float nReB = rB * cB[i] - iB * sB[i];
+                const float nImB = rB * sB[i] + iB * cB[i];
+                reB[i] = nReB;
+                imB[i] = nImB;
+
+                sum += nReA + nReB;
+            }
+
+            // Continuous Bowed / E-Bow self-sustaining excitation (only iterates driven partials!)
+            if (isContinuous) {
+                const float targetBow = held ? (0.30f + 0.70f * bowVelocity_) : 0.0f;
+                const float alpha = held ? bowAttackAlpha_ : bowReleaseAlpha_;
+                bowEnv_ += alpha * (targetBow - bowEnv_);
+                const float driveCeiling = std::clamp(1.0f - energy_ * 3.2f, 0.0f, 1.0f);
+                const float effDrive = bowEnv_ * driveCeiling;
+
+                if (effDrive > 0.0005f) {
+                    for (int i = 0; i < drivePartialCount_; ++i) {
+                        const float push = effDrive * driveWeight_[static_cast<size_t>(i)];
+                        if (push > 0.0f) {
+                            const float invMagA = 1.0f / std::sqrt(reA[i] * reA[i] + imA[i] * imA[i] + 1.0e-10f);
+                            reA[i] += reA[i] * (invMagA * push);
+                            imA[i] += imA[i] * (invMagA * push);
+
+                            const float invMagB = 1.0f / std::sqrt(reB[i] * reB[i] + imB[i] * imB[i] + 1.0e-10f);
+                            const float pushB = push * 0.72f;
+                            reB[i] += reB[i] * (invMagB * pushB);
+                            imB[i] += imB[i] * (invMagB * pushB);
+                        }
+                    }
+                    if (exciterMode_ == ExciterMode::Bowed) {
+                        rngState_ ^= rngState_ << 13;
+                        rngState_ ^= rngState_ >> 17;
+                        rngState_ ^= rngState_ << 5;
+                        const float white = (static_cast<float>(rngState_ & 0xFFFFu) / 32768.0f) - 1.0f;
+                        bowLp_ += 0.14f * (white - bowLp_);
+                        sum += bowLp_ * bowEnv_ * 0.018f;
+                    }
+                }
+            }
+
+            if (ageSamples_ < static_cast<uint64_t>(attackSamples_)) {
+                const float t = static_cast<float>(ageSamples_) / static_cast<float>(attackSamples_);
+                const float env = 0.5f - 0.5f * std::cos(kPi * t);
+                sum *= env;
+            }
+
+            if (hasRattle) {
+                const float absV = std::abs(sum);
+                if (absV > rattleThresh) {
+                    const float excess = absV - rattleThresh;
+                    const float buzz = std::tanh(excess * (8.0f + 16.0f * rattleAmt)) * (0.24f * rattleAmt);
+                    const float hp = buzz - rattleHpX_ + 0.78f * rattleHpY_;
+                    rattleHpX_ = buzz;
+                    rattleHpY_ = hp;
+                    sum += hp;
+                }
+            }
+
+            if (thumpEnv_ > 1.0e-5f) {
                 rngState_ ^= rngState_ << 13;
                 rngState_ ^= rngState_ >> 17;
                 rngState_ ^= rngState_ << 5;
                 const float white = (static_cast<float>(rngState_ & 0xFFFFu) / 32768.0f) - 1.0f;
-                bowLp_ += 0.14f * (white - bowLp_);
-                bowRosinNoise = bowLp_ * bowDrive * 0.018f;
-            }
-        }
-
-        // Soft amplitude limiter on continuous drive so Bowed/E-Bow swell smoothly to a steady singing level
-        const float driveCeiling = isContinuous ? std::clamp(1.0f - energy_ * 3.2f, 0.0f, 1.0f) : 0.0f;
-        const float effDrive = bowDrive * driveCeiling;
-
-        float sum = 0.0f;
-        for (int i = 0; i < numPartials_; ++i) {
-            auto& m = modes_[static_cast<size_t>(i)];
-
-            float gA = m.rA;
-            float gB = m.rB;
-            if (isDamping) {
-                const float d2 = d * d;
-                gA = m.rA + (m.rDamp - m.rA) * d2;
-                gB = m.rB + (m.rDamp - m.rB) * d2;
+                thumpLp_ += thumpLpAlpha_ * (white - thumpLp_);
+                const float hp = thumpLp_ - thumpHpX_ + 0.94f * thumpHpY_;
+                thumpHpX_ = thumpLp_;
+                thumpHpY_ = hp;
+                sum += hp * thumpEnv_;
+                thumpEnv_ *= thumpDecay_;
             }
 
-            float nReA = (m.reA * m.cosA - m.imA * m.sinA) * gA;
-            float nImA = (m.reA * m.sinA + m.imA * m.cosA) * gA;
+            const float sample = sum * voiceGain_;
+            outL[n] += sum * gainL;
+            outR[n] += sum * gainR;
+            bridgeBuf[n] += sample;
 
-            float nReB = (m.reB * m.cosB - m.imB * m.sinB) * gB;
-            float nImB = (m.reB * m.sinB + m.imB * m.cosB) * gB;
-
-            // Phase-locked self-sustaining excitation for Bowed / E-Bow
-            if (effDrive > 0.0005f && m.driveWeight > 0.0f) {
-                const float magA = std::hypot(nReA, nImA) + 1.0e-5f;
-                const float push = effDrive * m.driveWeight;
-                nReA += (nReA / magA) * push;
-                nImA += (nImA / magA) * push;
-
-                const float magB = std::hypot(nReB, nImB) + 1.0e-5f;
-                nReB += (nReB / magB) * (push * 0.72f);
-                nImB += (nImB / magB) * (push * 0.72f);
-            }
-
-            m.reA = nReA;
-            m.imA = nImA;
-            m.reB = nReB;
-            m.imB = nImB;
-
-            sum += nReA + nReB;
+            energy_ = energy_ * 0.998f + std::abs(sample) * 0.002f;
+            ++ageSamples_;
         }
 
-        sum += bowRosinNoise;
-
-        if (ageSamples_ < static_cast<uint64_t>(attackSamples_)) {
-            const float t = static_cast<float>(ageSamples_) / static_cast<float>(attackSamples_);
-            const float env = 0.5f - 0.5f * std::cos(3.14159265f * t);
-            sum *= env;
-        }
-
-        if (prep_.type != PrepType::None && prep_.rattle > 0.01f) {
-            const float r = std::clamp(prep_.rattle, 0.0f, 1.0f);
-            const float thresh = 0.020f * (1.15f - 0.75f * r);
-            const float absV = std::abs(sum);
-            if (absV > thresh) {
-                const float excess = absV - thresh;
-                const float buzz = std::tanh(excess * (8.0f + 16.0f * r)) * (0.24f * r);
-                const float hp = buzz - rattleHpX_ + 0.78f * rattleHpY_;
-                rattleHpX_ = buzz;
-                rattleHpY_ = hp;
-                sum += hp;
+        // Dynamic partial pruning: drop trailing silent high partials at block boundary
+        if (!isContinuous && ageSamples_ > static_cast<uint64_t>(attackSamples_)) {
+            while (numPartials_ > 1) {
+                const int last = numPartials_ - 1;
+                const float magSq = reA[last] * reA[last] + imA[last] * imA[last] +
+                                    reB[last] * reB[last] + imB[last] * imB[last];
+                if (magSq < 1.0e-11f) {
+                    --numPartials_;
+                } else {
+                    break;
+                }
             }
         }
-
-        if (thumpEnv_ > 1.0e-5f) {
-            rngState_ ^= rngState_ << 13;
-            rngState_ ^= rngState_ >> 17;
-            rngState_ ^= rngState_ << 5;
-            const float white = (static_cast<float>(rngState_ & 0xFFFFu) / 32768.0f) - 1.0f;
-            thumpLp_ += thumpLpAlpha_ * (white - thumpLp_);
-            const float hp = thumpLp_ - thumpHpX_ + 0.94f * thumpHpY_;
-            thumpHpX_ = thumpLp_;
-            thumpHpY_ = hp;
-            sum += hp * thumpEnv_;
-            thumpEnv_ *= thumpDecay_;
-        }
-
-        const float sample = sum * voiceGain_;
-        outL += sample * panL_;
-        outR += sample * panR_;
-        bridgeSum += sample;
-
-        energy_ = energy_ * 0.998f + std::abs(sample) * 0.002f;
-        ++ageSamples_;
 
         if (!isContinuous || bowEnv_ < 0.001f) {
             if (ageSamples_ > static_cast<uint64_t>(sampleRate_ * 0.08) && energy_ < 1.5e-5f) {
@@ -422,23 +478,11 @@ public:
     float getEnergy() const { return energy_; }
 
 private:
-    struct ModePair {
-        float reA = 0.0f, imA = 0.0f;
-        float cosA = 1.0f, sinA = 0.0f;
-        float rA = 0.999f;
-
-        float reB = 0.0f, imB = 0.0f;
-        float cosB = 1.0f, sinB = 0.0f;
-        float rB = 0.9995f;
-
-        float rDamp = 0.99f;
-        float driveWeight = 0.0f;
-    };
-
     double sampleRate_ = 48000.0;
     bool active_ = false;
     int midiNote_ = -1;
     int numPartials_ = 0;
+    int drivePartialCount_ = 0;
     int attackSamples_ = 32;
     uint64_t triggerStamp_ = 0;
     uint64_t ageSamples_ = 0;
@@ -446,7 +490,24 @@ private:
     KeyPhysics physics_{};
     KeyPrepSlot prep_{};
     ExciterMode exciterMode_ = ExciterMode::Hammer;
-    std::array<ModePair, kMaxPartials> modes_{};
+
+    // 32-byte aligned Structure-of-Arrays (SoA) for SIMD auto-vectorization
+    alignas(32) std::array<float, kMaxPartials> reA_{};
+    alignas(32) std::array<float, kMaxPartials> imA_{};
+    alignas(32) std::array<float, kMaxPartials> reB_{};
+    alignas(32) std::array<float, kMaxPartials> imB_{};
+    alignas(32) std::array<float, kMaxPartials> cosA_{};
+    alignas(32) std::array<float, kMaxPartials> sinA_{};
+    alignas(32) std::array<float, kMaxPartials> cosB_{};
+    alignas(32) std::array<float, kMaxPartials> sinB_{};
+    alignas(32) std::array<float, kMaxPartials> rA_{};
+    alignas(32) std::array<float, kMaxPartials> rB_{};
+    alignas(32) std::array<float, kMaxPartials> rDamp_{};
+    alignas(32) std::array<float, kMaxPartials> cUndampA_{};
+    alignas(32) std::array<float, kMaxPartials> sUndampA_{};
+    alignas(32) std::array<float, kMaxPartials> cUndampB_{};
+    alignas(32) std::array<float, kMaxPartials> sUndampB_{};
+    alignas(32) std::array<float, kMaxPartials> driveWeight_{};
 
     float smoothedDamper_ = 0.0f;
     float damperSmoothAlpha_ = 0.001f;
